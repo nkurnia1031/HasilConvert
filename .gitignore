@@ -1,0 +1,11 @@
+/bot/
+/list.txt
+/list2.txt
+/.venv/
+/.pytest_cache/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.log
+.pass
+**/.pass

@@ -1,0 +1,3 @@
+# Satu path folder per baris.
+# Salin file ini menjadi list.txt, lalu ganti contoh di bawah.
+/path/ke/folder-media

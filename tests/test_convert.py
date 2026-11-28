@@ -1,0 +1,149 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import convert
+
+
+class ConvertTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+        self.folder = Path(self.temporary_directory.name)
+        self.source = self.folder / "tiny.mp4"
+        self.output = self.folder / "tiny_recode.mp4"
+        self.source.write_bytes(b"source video")
+
+    def test_deletes_source_after_valid_small_recode(self):
+        def encode(command, **kwargs):
+            Path(command[-1]).write_bytes(b"small valid video")
+            return 0
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe":
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        with patch.object(convert, "run_limited", side_effect=encode), patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ) as run_external:
+            convert.convert_ts_to_mp4(str(self.source), cpu_quota=None)
+
+        self.assertFalse(self.source.exists())
+        self.assertTrue(self.output.is_file())
+        self.assertLess(self.output.stat().st_size, 100 * 1024)
+        self.assertEqual(
+            [call.args[0][0] for call in run_external.call_args_list],
+            ["ffprobe", "ffmpeg"],
+        )
+
+    def test_keeps_source_when_recode_has_no_valid_video_stream(self):
+        def encode(command, **kwargs):
+            Path(command[-1]).write_bytes(b"corrupt output")
+            return 0
+
+        def verify(command, **kwargs):
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="invalid MP4"
+            )
+
+        with patch.object(convert, "run_limited", side_effect=encode), patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ) as run_external:
+            convert.convert_ts_to_mp4(str(self.source), cpu_quota=None)
+
+        self.assertTrue(self.source.exists())
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(len(run_external.call_args_list), 1)
+        self.assertEqual(run_external.call_args_list[0].args[0][0], "ffprobe")
+
+    def test_keeps_source_when_full_decode_fails(self):
+        def encode(command, **kwargs):
+            Path(command[-1]).write_bytes(b"video stream with damaged frames")
+            return 0
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe":
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr=b"decode error"
+            )
+
+        with patch.object(convert, "run_limited", side_effect=encode), patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ) as run_external:
+            convert.convert_ts_to_mp4(str(self.source), cpu_quota=None)
+
+        self.assertTrue(self.source.exists())
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(
+            [call.args[0][0] for call in run_external.call_args_list],
+            ["ffprobe", "ffmpeg"],
+        )
+
+    def test_rerun_removes_source_when_existing_recode_is_valid(self):
+        self.output.write_bytes(b"small valid video")
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe":
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        with patch.object(convert, "run_limited") as encode, patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ) as run_external:
+            convert.convert_all_ts_files(
+                str(self.folder), threads=1, cpu_quota=None
+            )
+
+        self.assertFalse(self.source.exists())
+        self.assertTrue(self.output.is_file())
+        encode.assert_not_called()
+        self.assertEqual(
+            [call.args[0][0] for call in run_external.call_args_list],
+            ["ffprobe", "ffmpeg"],
+        )
+
+    def test_rerun_reencodes_instead_of_deleting_source_for_invalid_recode(self):
+        self.output.write_bytes(b"corrupt old output")
+        probe_calls = 0
+
+        def verify(command, **kwargs):
+            nonlocal probe_calls
+            if command[0] == "ffprobe":
+                probe_calls += 1
+                if probe_calls == 1:
+                    return subprocess.CompletedProcess(
+                        command, 1, stdout="", stderr="invalid old output"
+                    )
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        def encode(command, **kwargs):
+            Path(command[-1]).write_bytes(b"small valid replacement")
+            return 0
+
+        with patch.object(convert, "run_limited", side_effect=encode) as encoder, patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ):
+            convert.convert_all_ts_files(
+                str(self.folder), threads=1, cpu_quota=None
+            )
+
+        self.assertFalse(self.source.exists())
+        self.assertEqual(encoder.call_count, 1)
+        self.assertEqual(self.output.read_bytes(), b"small valid replacement")
+
+
+if __name__ == "__main__":
+    unittest.main()
