@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 import unittest
@@ -143,6 +144,53 @@ class ConvertTests(unittest.TestCase):
         self.assertFalse(self.source.exists())
         self.assertEqual(encoder.call_count, 1)
         self.assertEqual(self.output.read_bytes(), b"small valid replacement")
+
+    def test_reports_ffmpeg_progress_for_the_active_video(self):
+        bin_directory = self.folder / "bin"
+        bin_directory.mkdir()
+        ffprobe = bin_directory / "ffprobe"
+        ffprobe.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if 'format=duration' in ' '.join(sys.argv):\n"
+            "    print('10.0')\n"
+            "elif '-select_streams' in sys.argv:\n"
+            "    print('video')\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        ffprobe.chmod(0o755)
+        ffmpeg = bin_directory / "ffmpeg"
+        ffmpeg.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if '-progress' in sys.argv:\n"
+            "    with open(sys.argv[-1], 'wb') as output:\n"
+            "        output.write(b'valid video')\n"
+            "    print('out_time_us=5000000', flush=True)\n"
+            "    print('progress=continue', flush=True)\n"
+            "    print('out_time_us=10000000', flush=True)\n"
+            "    print('progress=end', flush=True)\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        ffmpeg.chmod(0o755)
+
+        progress_events = []
+        with patch.dict(
+            "os.environ",
+            {"PATH": f"{bin_directory}{os.pathsep}{os.environ['PATH']}"},
+        ):
+            convert.convert_ts_to_mp4(
+                str(self.source), cpu_quota=None, progress_callback=progress_events.append
+            )
+
+        self.assertFalse(self.source.exists())
+        self.assertEqual(
+            [event.percent for event in progress_events if event.status == "progress"],
+            [50.0, 99.0],
+        )
+        self.assertEqual(progress_events[-1].status, "completed")
 
 
 if __name__ == "__main__":

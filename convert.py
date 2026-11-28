@@ -1,10 +1,14 @@
-import os
-import sys
-import time
-import signal
-import shutil
 import argparse
+import os
+import shutil
+import signal
 import subprocess
+import sys
+import threading
+import time
+from typing import Callable, Optional
+
+from media_progress import ProgressCallback, emit_progress
 
 VIDEO_EXT = (".mp4", ".avi", ".mov", ".wmv", ".mkv", ".ts", ".m4v")
 IS_WINDOWS = os.name == "nt"
@@ -25,11 +29,26 @@ def low_priority_kwargs():
     return {"preexec_fn": lambda: os.nice(15)}
 
 
+def low_priority_command(cmd):
+    """Lower process priority without using preexec_fn in the live UI process."""
+    if IS_WINDOWS:
+        return cmd, low_priority_kwargs()
+    nice = shutil.which("nice")
+    if nice:
+        return [nice, "-n", "15"] + cmd, {}
+    return cmd, {}
+
+
 def is_root():
     return not IS_WINDOWS and os.geteuid() == 0
 
 
-def run_limited(cmd, cpu_quota=None, threads=1):
+def run_limited(
+    cmd,
+    cpu_quota=None,
+    threads=1,
+    progress_callback: Optional[Callable[[float], None]] = None,
+):
     """
     Jalankan cmd dengan batas CPU (cpu_quota = persen dari SATU core,
     sama seperti systemd CPUQuota / cpulimit; 80 = 0.8 core).
@@ -40,6 +59,114 @@ def run_limited(cmd, cpu_quota=None, threads=1):
     Return: returncode.
     """
     kwargs = low_priority_kwargs()
+
+    if progress_callback is not None:
+        if cpu_quota and is_root() and shutil.which("systemd-run"):
+            cmd = [
+                "systemd-run", "--scope", "--quiet", "-p",
+                f"CPUQuota={cpu_quota}%", "-p", "Nice=15",
+            ] + cmd
+            cpu_quota = None
+            kwargs = {}
+        elif cpu_quota and IS_WINDOWS:
+            print("Peringatan: --cpu-quota tidak didukung di Windows, diabaikan.")
+            cpu_quota = None
+        elif not IS_WINDOWS:
+            cmd, kwargs = low_priority_command(cmd)
+
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            **kwargs,
+        )
+        callback_errors = []
+        stderr_lines = []
+
+        def read_stderr():
+            stderr_lines.extend(process.stderr)
+
+        def read_progress():
+            fields = {}
+            for line in process.stdout:
+                key, separator, value = line.strip().partition("=")
+                if not separator:
+                    continue
+                fields[key] = value
+                if key != "progress":
+                    continue
+
+                try:
+                    if "out_time_us" in fields:
+                        seconds = int(fields["out_time_us"]) / 1_000_000
+                    elif "out_time_ms" in fields:
+                        seconds = int(fields["out_time_ms"]) / 1_000_000
+                    else:
+                        hours, minutes, remainder = fields["out_time"].split(":")
+                        seconds = (
+                            int(hours) * 3600
+                            + int(minutes) * 60
+                            + float(remainder)
+                        )
+                except (KeyError, TypeError, ValueError):
+                    fields.clear()
+                    continue
+                try:
+                    progress_callback(seconds)
+                except Exception as error:
+                    callback_errors.append(error)
+                fields.clear()
+
+        progress_reader = threading.Thread(target=read_progress, daemon=True)
+        stderr_reader = threading.Thread(target=read_stderr, daemon=True)
+        progress_reader.start()
+        stderr_reader.start()
+
+        try:
+            duty = (
+                min(1.0, cpu_quota / (100.0 * max(1, threads)))
+                if cpu_quota
+                else 1.0
+            )
+            if duty >= 1.0:
+                process.wait()
+            else:
+                slice_s = 0.5
+                while process.poll() is None:
+                    try:
+                        process.wait(timeout=slice_s * duty)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if process.poll() is not None:
+                            break
+                    process.send_signal(signal.SIGSTOP)
+                    try:
+                        time.sleep(slice_s * (1 - duty))
+                    finally:
+                        if process.poll() is None:
+                            process.send_signal(signal.SIGCONT)
+                process.wait()
+        finally:
+            if process.poll() is None:
+                try:
+                    process.send_signal(signal.SIGCONT)
+                except Exception:
+                    pass
+                process.kill()
+                process.wait()
+            progress_reader.join()
+            stderr_reader.join()
+            process.stdout.close()
+            process.stderr.close()
+
+        if process.returncode != 0 and stderr_lines:
+            error_output = "".join(stderr_lines)
+            print(error_output, end="" if error_output.endswith("\n") else "\n")
+        if callback_errors:
+            print(f"Peringatan: pembaruan progres gagal: {callback_errors[0]}")
+        return process.returncode
 
     if not cpu_quota:
         return subprocess.run(cmd, **kwargs).returncode
@@ -82,32 +209,42 @@ def run_limited(cmd, cpu_quota=None, threads=1):
     return p.returncode
 
 
-def verify_mp4_file(mp4_file, threads=1):
+def verify_mp4_file(mp4_file, threads=1, progress_mode=False):
     if not os.path.isfile(mp4_file) or os.path.getsize(mp4_file) == 0:
         return False, "file recode tidak ada atau kosong"
 
+    probe_command = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+        mp4_file,
+    ]
+    if progress_mode:
+        probe_command, probe_kwargs = low_priority_command(probe_command)
+    else:
+        probe_kwargs = low_priority_kwargs()
     probe = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=codec_type", "-of", "csv=p=0",
-            mp4_file,
-        ],
+        probe_command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        **low_priority_kwargs(),
+        **probe_kwargs,
     )
     if probe.returncode != 0 or "video" not in probe.stdout.splitlines():
         detail = probe.stderr.strip() or "stream video tidak ditemukan"
         return False, detail
 
+    check_command = [
+        "ffmpeg", "-v", "error", "-xerror", "-nostdin", "-threads",
+        str(threads), "-i", mp4_file, "-f", "null", "-",
+    ]
+    if progress_mode:
+        check_command, check_kwargs = low_priority_command(check_command)
+    else:
+        check_kwargs = low_priority_kwargs()
     check = subprocess.run(
-        [
-            "ffmpeg", "-v", "error", "-xerror", "-nostdin", "-threads",
-            str(threads), "-i", mp4_file, "-f", "null", "-",
-        ],
+        check_command,
         stderr=subprocess.PIPE,
-        **low_priority_kwargs(),
+        **check_kwargs,
     )
     if check.returncode != 0:
         detail = check.stderr.decode("utf-8", errors="replace").strip()
@@ -116,23 +253,59 @@ def verify_mp4_file(mp4_file, threads=1):
     return True, ""
 
 
-def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None):
+def get_video_duration(video_file):
+    probe_command, probe_kwargs = low_priority_command([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", video_file,
+    ])
+    probe = subprocess.run(
+        probe_command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **probe_kwargs,
+    )
+    if probe.returncode != 0:
+        return None
+    try:
+        duration = float(probe.stdout.strip())
+    except ValueError:
+        return None
+    return duration if duration > 0 else None
+
+
+def find_video_files(source_folder):
+    video_paths = []
+    for root, dirs, files in os.walk(source_folder):
+        dirs.sort()
+        for filename in sorted(files):
+            if filename.lower().endswith(VIDEO_EXT):
+                video_paths.append(os.path.join(root, filename))
+    return video_paths
+
+
+def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
+                      progress_callback: Optional[ProgressCallback] = None):
     threads = threads or default_threads()
+    emit_progress(progress_callback, ts_file, "video", "started", percent=0)
     try:
         base_name, _ = os.path.splitext(ts_file)
         mp4_file = f"{base_name}_{suffix}.mp4"
 
         # Bersihkan sumber tertinggal bila hasil recode dari proses sebelumnya valid.
         if os.path.isfile(mp4_file):
-            valid, reason = verify_mp4_file(mp4_file, threads)
+            valid, reason = verify_mp4_file(
+                mp4_file, threads, progress_mode=progress_callback is not None
+            )
             if valid:
                 os.remove(ts_file)
                 print(f"File {ts_file} dihapus; recode valid sudah ada: {mp4_file}.")
-                return
+                emit_progress(progress_callback, ts_file, "video", "completed", percent=100)
+                return True
             print(f"Recode yang ada tidak valid ({reason}); mencoba ulang: {mp4_file}")
 
         # Konversi (dibatasi thread + prioritas rendah + quota CPU opsional)
-        rc = run_limited([
+        command = [
             "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
             "-threads", str(threads),
             "-i", ts_file,
@@ -140,39 +313,86 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None):
             "-x265-params", f"pools={threads}:frame-threads=1:log-level=error",
             "-vf", "scale=-2:720", "-crf", "23",
             "-c:a", "aac",
-            mp4_file,
-        ], cpu_quota=cpu_quota, threads=threads)
+        ]
+        duration = None
+        if progress_callback is not None:
+            duration = get_video_duration(ts_file)
+            command.extend(["-progress", "pipe:1", "-stats_period", "0.25", "-nostats"])
+        command.append(mp4_file)
+
+        def report_seconds(seconds):
+            percent = (
+                min(99.0, max(0.0, seconds / duration * 100))
+                if duration
+                else None
+            )
+            operation = "Encode" if duration else f"Encode {seconds:.1f}s"
+            emit_progress(
+                progress_callback,
+                ts_file,
+                "video",
+                "progress",
+                percent=percent,
+                operation=operation,
+            )
+
+        rc = run_limited(
+            command,
+            cpu_quota=cpu_quota,
+            threads=threads,
+            progress_callback=report_seconds if progress_callback is not None else None,
+        )
 
         if rc != 0:
             print(f"Gagal konversi {ts_file} (ffmpeg code {rc}).")
-            return
+            emit_progress(progress_callback, ts_file, "video", "failed", percent=100)
+            return False
 
-        valid, reason = verify_mp4_file(mp4_file, threads)
+        valid, reason = verify_mp4_file(
+            mp4_file, threads, progress_mode=progress_callback is not None
+        )
         if valid:
             os.remove(ts_file)
             print(f"File {ts_file} dihapus karena sudah berhasil dikonversi.")
+            emit_progress(progress_callback, ts_file, "video", "completed", percent=100)
+            return True
         else:
             print(f"Verifikasi gagal untuk {mp4_file}: {reason}")
+            emit_progress(progress_callback, ts_file, "video", "failed", percent=100)
+            return False
 
     except Exception as e:
         print(f"Error pada {ts_file}: {e}")
+        emit_progress(progress_callback, ts_file, "video", "failed", percent=100)
+        return False
 
 
 def convert_all_ts_files(source_folder, suffix="recode", threads=None,
-                         pause=0, cpu_quota=None):
+                         pause=0, cpu_quota=None,
+                         progress_callback: Optional[ProgressCallback] = None):
     try:
-        for root, dirs, files in os.walk(source_folder):
-            for f in files:
-                if not f.lower().endswith(VIDEO_EXT):
-                    continue
-                if suffix in f:
-                    print("skipped:", f)
-                    continue
-                print(f)
-                convert_ts_to_mp4(os.path.join(root, f), suffix, threads, cpu_quota)
-                # Jeda antar file supaya CPU sempat turun
-                if pause > 0:
-                    time.sleep(pause)
+        for video_path in find_video_files(source_folder):
+            if suffix in os.path.basename(video_path):
+                print("skipped:", os.path.basename(video_path))
+                emit_progress(
+                    progress_callback,
+                    video_path,
+                    "video",
+                    "skipped",
+                    percent=100,
+                )
+                continue
+            print(os.path.basename(video_path))
+            convert_ts_to_mp4(
+                video_path,
+                suffix,
+                threads,
+                cpu_quota,
+                progress_callback=progress_callback,
+            )
+            # Jeda antar file supaya CPU sempat turun
+            if pause > 0:
+                time.sleep(pause)
     except Exception as e:
         print(f"Error: {e}")
 

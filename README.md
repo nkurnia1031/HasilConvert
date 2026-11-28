@@ -5,6 +5,7 @@ Kumpulan skrip Python untuk mengonversi video, mengecilkan dan mengarsipkan gamb
 ## Kebutuhan
 
 - Python 3.9 atau lebih baru
+- Rich untuk dashboard progres (`python3 -m pip install -r requirements.txt`)
 - `ffmpeg` dan `ffprobe` untuk konversi video
 - ImageMagick (`mogrify` atau `magick`) untuk gambar
 - `7z` untuk arsip ZIP dan 7z
@@ -40,6 +41,8 @@ python3 jalan.py
 ```
 
 Edit `list.txt` dan isi satu path folder per baris. File `list.txt` diabaikan Git karena berisi path lokal.
+
+`jalan.py` menampilkan dashboard progres live per folder, hitungan seluruh video dan gambar, progres file aktif dari FFmpeg/ImageMagick, serta progres pembuatan ZIP gambar.
 
 ### Ekstraksi arsip
 

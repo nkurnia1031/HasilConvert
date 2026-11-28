@@ -31,6 +31,9 @@ with open(os.environ["MOGRIFY_LOG"], "a", encoding="utf-8") as log:
     log.write(" ".join(args[:-1]) + "\n")
 
 image_path = args[-1]
+if "-monitor" in args:
+    print(f"Resize/Image/{image_path}: 50% complete", file=sys.stderr, flush=True)
+    print(f"Save/Image/{image_path}: 100% complete", file=sys.stderr, flush=True)
 with open(image_path, encoding="utf-8") as image_file:
     image = json.load(image_file)
 if image.get("fail_mogrify"):
@@ -276,6 +279,34 @@ class ImageCompressTests(unittest.TestCase):
         with zipfile.ZipFile(next_archive) as archive:
             self.assertEqual(archive.namelist(), ["photo_recode.jpg"])
             self.assertIsNone(archive.testzip())
+
+    def test_reports_image_processing_and_zip_progress(self):
+        source = self.root / "album" / "photo.jpg"
+        self._write_image(source, [[1800, 1200]])
+        events = []
+
+        status = img_compress.compress_images(
+            str(self.root / "album"), progress_callback=events.append
+        )
+
+        self.assertEqual(status, 0)
+        self.assertTrue(
+            any(
+                event.stage == "image"
+                and event.status == "progress"
+                and event.percent == 50
+                for event in events
+            )
+        )
+        self.assertTrue(
+            any(
+                event.stage == "zip"
+                and event.status == "progress"
+                and event.completed == 1
+                and event.total == 1
+                for event in events
+            )
+        )
 
 
 if __name__ == "__main__":
