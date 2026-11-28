@@ -128,7 +128,6 @@ class FolderProgress:
                     f"{os.path.basename(event.path)}"
                 )
             )
-        if event.status in {"started", "completed", "skipped", "failed"}:
             self.live.update(self.render(), refresh=True)
 
     def _update_media_file(self, event):
