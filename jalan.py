@@ -1,56 +1,160 @@
 import os
+import threading
 from collections import deque
+from contextlib import redirect_stderr, redirect_stdout
 
 from rich.console import Console, Group
 from rich.live import Live
 from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, Column, Progress, SpinnerColumn, TextColumn
+from rich.text import Text
 
 import convert
 import img_compress
 
 
-class FolderProgress:
-    def __init__(self, console, folder, folder_index, folder_total, media_files):
-        self.console = console
-        self.folder = folder
-        self.folder_index = folder_index
-        self.folder_total = folder_total
-        self.media_files = media_files
-        self.file_indexes = {
-            self._path_key(path): index
-            for index, path in enumerate(media_files, start=1)
-        }
-        self.completed_files = set()
-        self.completed_count = 0
-        self.recent_events = deque(maxlen=5)
+TERMINAL_STATUSES = {"completed", "skipped", "failed"}
 
-        self.file_progress = Progress(
-            TextColumn(
-                "{task.description}",
-                table_column=Column(ratio=1, max_width=64, overflow="ellipsis"),
-            ),
+
+class ProcessLogStream:
+    """Collect ordinary Python output for the dashboard's log panel."""
+
+    def __init__(self, changed, max_lines=5):
+        self.changed = changed
+        self.lines = deque(maxlen=max_lines)
+        self.pending = ""
+        self.lock = threading.Lock()
+
+    def write(self, value):
+        if not value:
+            return 0
+        value = str(value)
+        with self.lock:
+            fragments = value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            self.pending += fragments[0]
+            for fragment in fragments[1:]:
+                self.lines.append(self.pending)
+                self.pending = fragment
+            visible = list(self.lines)
+            if self.pending:
+                visible.append(self.pending)
+        self.changed(visible)
+        return len(value)
+
+    def flush(self):
+        with self.lock:
+            if self.pending:
+                self.lines.append(self.pending)
+                self.pending = ""
+            visible = list(self.lines)
+        self.changed(visible)
+
+    def isatty(self):
+        return False
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+
+class FolderProgress:
+    def __init__(
+        self,
+        console,
+        source_folder,
+        source_index,
+        source_total,
+        directory_files,
+    ):
+        self.console = console
+        self.source_folder = os.path.abspath(source_folder)
+        self.source_index = source_index
+        self.source_total = source_total
+        self.directory_files = directory_files
+        self.directory_paths = list(directory_files)
+        self.directory_indexes = {
+            self._path_key(path): index
+            for index, path in enumerate(self.directory_paths, start=1)
+        }
+        self.directory_files_by_key = {
+            self._path_key(path): files
+            for path, files in directory_files.items()
+        }
+        self.directory_children = {self._path_key(path): [] for path in self.directory_paths}
+        for directory in self.directory_paths:
+            parent_key = self._path_key(os.path.dirname(directory))
+            directory_key = self._path_key(directory)
+            if parent_key in self.directory_children:
+                self.directory_children[parent_key].append(directory_key)
+        self.video_done = set()
+        self.image_done = set()
+        self.zip_done = {
+            self._path_key(directory)
+            for directory, files in directory_files.items()
+            if not files["images"]
+        }
+        self.finished_directories = set()
+        self.active_directory = self._path_key(self.source_folder)
+        self.active_file = None
+        self.active_stage = "Waiting for media file..."
+        self.active_lock = threading.RLock()
+        self.log_lines = []
+
+        self.directory_progress = Progress(
+            TextColumn("{task.description}"),
             BarColumn(),
-            TextColumn("{task.fields[completed_count]}/{task.fields[count_total]}"),
+            TextColumn("{task.fields[count_label]}"),
             TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
             console=console,
             auto_refresh=False,
             expand=True,
         )
-        self.file_task = self.file_progress.add_task(
-            "Media files",
-            total=max(1, len(media_files)),
+        self.directory_task = self.directory_progress.add_task(
+            "Directories in source tree",
+            total=max(1, len(directory_files)),
             completed=0,
-            completed_count=0,
-            count_total=len(media_files),
+            count_label=f"0/{len(directory_files)} folders",
         )
+
+        self.video_progress = self._make_type_progress()
+        self.video_task = self.video_progress.add_task(
+            "Video files · waiting for active folder",
+            total=1,
+            completed=0,
+            count_label="0/0 files",
+        )
+        self.image_progress = self._make_type_progress()
+        self.image_task = self.image_progress.add_task(
+            "Photo files · waiting for active folder",
+            total=1,
+            completed=0,
+            count_label="0/0 files",
+        )
+        self.media_stages = {
+            "video": {
+                "files_key": "videos",
+                "done": self.video_done,
+                "progress": self.video_progress,
+                "task": self.video_task,
+                "label": "Video files",
+                "item_label": "Video",
+            },
+            "image": {
+                "files_key": "images",
+                "done": self.image_done,
+                "progress": self.image_progress,
+                "task": self.image_task,
+                "label": "Photo files",
+                "item_label": "Photo",
+            },
+        }
 
         self.active_progress = Progress(
             SpinnerColumn(),
             TextColumn(
                 "{task.description}",
-                table_column=Column(ratio=1, max_width=64, overflow="ellipsis"),
+                table_column=Column(ratio=1, overflow="fold"),
             ),
             BarColumn(),
             TextColumn("{task.fields[progress_label]}"),
@@ -68,7 +172,7 @@ class FolderProgress:
         self.zip_progress = Progress(
             TextColumn(
                 "{task.description}",
-                table_column=Column(ratio=1, max_width=64, overflow="ellipsis"),
+                table_column=Column(ratio=1, max_width=80, overflow="ellipsis"),
             ),
             BarColumn(),
             TextColumn("{task.fields[completed_count]}/{task.fields[count_total]}"),
@@ -90,6 +194,35 @@ class FolderProgress:
             console=console,
             refresh_per_second=10,
             transient=False,
+            redirect_stdout=False,
+            redirect_stderr=False,
+        )
+        self.log_stream = ProcessLogStream(self._log_changed)
+        for stage in self.media_stages:
+            self._refresh_type_progress(self.active_directory, stage)
+
+        for directory, files in directory_files.items():
+            directory_key = self._path_key(directory)
+            if (
+                not files["videos"]
+                and not files["images"]
+                and not self.directory_children[directory_key]
+            ):
+                self.finished_directories.add(directory_key)
+        self._refresh_directory_progress()
+
+    def _make_type_progress(self):
+        return Progress(
+            TextColumn(
+                "{task.description}",
+                table_column=Column(ratio=1, overflow="fold"),
+            ),
+            BarColumn(),
+            TextColumn("{task.fields[count_label]}"),
+            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+            console=self.console,
+            auto_refresh=False,
+            expand=True,
         )
 
     def __enter__(self):
@@ -97,62 +230,118 @@ class FolderProgress:
         return self
 
     def __exit__(self, exception_type, exception, traceback):
+        self.log_stream.flush()
         self.live.stop()
 
     def render(self):
-        folder_title = escape(
-            f"Folder {self.folder_index}/{self.folder_total}: {self.folder}"
-        )
-        return Group(
-            Panel(self.file_progress, title="Folder progress", border_style="blue"),
-            Panel(self.active_progress, title="Current file", border_style="purple"),
-            Panel(self.zip_progress, title="Image ZIP progress", border_style="cyan"),
-            Panel(
-                "\n".join(self.recent_events) or "No files processed yet",
-                title="Recent activity",
-                border_style="green",
-            ),
-            Panel(folder_title, title="Running folder", border_style="bright_blue"),
-        )
+        with self.active_lock:
+            active_directory = self._display_path(self.active_directory)
+            active_directory_index = self.directory_indexes.get(
+                self.active_directory, 0
+            )
+            active_title = f"{self.active_stage} · {self.active_file or active_directory}"
+            log = "\n".join(escape(line) for line in self.log_lines)
+            if not log:
+                log = "No script output yet"
+            return Group(
+                Panel(
+                    self.directory_progress,
+                    title=(
+                        "Folders finished · processed/skipped/failed · "
+                        f"source {self.source_index}/{self.source_total}"
+                    ),
+                    border_style="blue",
+                ),
+                Panel(
+                    Group(
+                        Text(
+                            f"Folder {active_directory_index}/{len(self.directory_paths)}: "
+                            f"{active_directory}",
+                            overflow="fold",
+                        ),
+                        self.video_progress,
+                        self.image_progress,
+                    ),
+                    title="Active folder",
+                    border_style="bright_blue",
+                ),
+                Panel(
+                    Group(Text(active_title, overflow="fold"), self.active_progress),
+                    title="Current file · full path",
+                    border_style="purple",
+                ),
+                Panel(
+                    self.zip_progress,
+                    title="Image ZIP progress",
+                    border_style="cyan",
+                ),
+                Panel(log, title="Process log", border_style="yellow"),
+            )
 
     def update(self, event):
-        if event.stage == "zip":
-            self._update_zip(event)
-        else:
-            self._update_media_file(event)
+        with self.active_lock:
+            previous_directory = self.active_directory
+            event_directory = os.path.dirname(os.path.abspath(event.path))
+            directory_key = self._path_key(event_directory)
+            if directory_key not in self.directory_files_by_key:
+                directory_key = self._path_key(self.source_folder)
+            self.active_directory = directory_key
 
-        if event.status in {"started", "completed", "skipped", "failed"}:
-            self.recent_events.append(
-                escape(
-                    f"{event.status.capitalize()} {event.stage}: "
-                    f"{os.path.basename(event.path)}"
-                )
-            )
-            self.live.update(self.render(), refresh=True)
+            if directory_key != previous_directory:
+                for stage in self.media_stages:
+                    self._refresh_type_progress(directory_key, stage)
 
-    def _update_media_file(self, event):
-        file_index = self.file_indexes.get(self._path_key(event.path))
-        if file_index is None:
-            return
+            if event.stage == "zip":
+                self._update_zip(event, directory_key)
+            else:
+                self._update_media_file(event, directory_key)
 
+            self._refresh_directory_progress()
+            self._refresh()
+
+    def _update_media_file(self, event, directory_key):
+        media_stage = self.media_stages[event.stage]
+        files = self.directory_files_by_key.get(
+            directory_key,
+            {"videos": [], "images": []},
+        )
+        paths = files[media_stage["files_key"]]
+        keys = media_stage["done"]
+        event_key = self._path_key(event.path)
+        file_index = next(
+            (index for index, path in enumerate(paths, start=1)
+             if self._path_key(path) == event_key),
+            0,
+        )
+        if not file_index:
+            # Some compressors emit a recoded path for ZIP events; ordinary
+            # file events should always refer to a discovered source file.
+            file_index = 1 if paths else 0
+
+        self.active_file = os.path.abspath(event.path)
+        self.active_stage = (
+            f"{media_stage['item_label']} {file_index}/{len(paths)}"
+            if paths
+            else media_stage["item_label"]
+        )
         filename = os.path.basename(event.path)
-        label = f"{event.stage.capitalize()} {file_index}/{len(self.media_files)} · {filename}"
+        label = f"{media_stage['item_label']} · {filename}"
         if event.operation:
             label = f"{event.operation} · {label}"
-        if event.status in {"skipped", "failed", "completed"}:
+        if event.status in TERMINAL_STATUSES:
             label = f"{event.status.capitalize()} · {label}"
 
         percent = event.percent
         if percent is None and event.status == "started":
             percent = 0
-        if event.status in {"completed", "skipped", "failed"}:
+        if event.status in TERMINAL_STATUSES:
             percent = 100
         update = {"description": escape(label)}
         if percent is None and event.status == "progress":
             update.update(total=None, completed=0, progress_label="working")
         else:
             update.update(total=100, progress_label=f"{percent or 0:.0f}%")
-            if event.status in {"completed", "skipped", "failed"}:
+            if event.status in TERMINAL_STATUSES:
                 update["completed"] = 100
             elif percent is not None:
                 update["completed"] = min(100, max(0, percent))
@@ -160,22 +349,34 @@ class FolderProgress:
                 update["completed"] = 0
         self.active_progress.update(self.active_task, **update)
 
-        if event.status in {"completed", "skipped", "failed"}:
-            key = self._path_key(event.path)
-            if key not in self.completed_files:
-                self.completed_files.add(key)
-                self.completed_count += 1
-                self.file_progress.update(
-                    self.file_task,
-                    completed=self.completed_count,
-                    completed_count=self.completed_count,
-                )
+        if event.status in TERMINAL_STATUSES and event_key not in keys:
+            keys.add(event_key)
+            self._refresh_type_progress(directory_key, event.stage)
 
-    def _update_zip(self, event):
+    def _refresh_type_progress(self, directory_key, stage):
+        files = self.directory_files_by_key.get(
+            directory_key,
+            {"videos": [], "images": []},
+        )
+        media_stage = self.media_stages[stage]
+        paths = files[media_stage["files_key"]]
+        done = media_stage["done"]
+        completed = sum(self._path_key(path) in done for path in paths)
+        total = len(paths)
+        directory = self._display_path(directory_key)
+        media_stage["progress"].update(
+            media_stage["task"],
+            description=f"{media_stage['label']} · {directory}",
+            total=max(1, total),
+            completed=completed,
+            count_label=f"{completed}/{total} files",
+        )
+
+    def _update_zip(self, event, directory_key):
         total = event.total or 0
         completed = event.completed or 0
-        label = f"ZIP {completed}/{total} · {os.path.basename(event.path)}"
-        if event.status in {"completed", "failed"}:
+        label = f"ZIP {completed}/{total} · {event.path}"
+        if event.status in TERMINAL_STATUSES:
             label = f"{event.status.capitalize()} · {label}"
         self.zip_progress.update(
             self.zip_task,
@@ -185,14 +386,89 @@ class FolderProgress:
             completed_count=completed,
             count_total=total,
         )
+        if event.status in TERMINAL_STATUSES:
+            self.zip_done.add(directory_key)
+
+    def finish_unreported(self):
+        """Close out discovered files even when a tool exits without callbacks."""
+        with self.active_lock:
+            notices = []
+            for directory, files in self.directory_files.items():
+                directory_key = self._path_key(directory)
+                for stage, media_stage in self.media_stages.items():
+                    paths = files[media_stage["files_key"]]
+                    done = media_stage["done"]
+                    for path in paths:
+                        if self._path_key(path) in done:
+                            continue
+                        done.add(self._path_key(path))
+                        notices.append(
+                            f"Failed {stage}: no terminal progress event · {path}"
+                        )
+                    if directory_key == self.active_directory:
+                        self._refresh_type_progress(directory_key, stage)
+                if files["images"] and directory_key not in self.zip_done:
+                    self.zip_done.add(directory_key)
+                    notices.append(f"ZIP outcome not reported · {directory}")
+            self._refresh_directory_progress()
+            if notices:
+                self.log_stream.write("\n".join(notices) + "\n")
+            self._refresh()
+
+    def log(self, message):
+        self.log_stream.write(f"{message}\n")
+
+    def _log_changed(self, lines):
+        with self.active_lock:
+            self.log_lines = lines
+            self._refresh()
+
+    def _refresh_directory_progress(self):
+        changed = True
+        while changed:
+            changed = False
+            for directory, files in self.directory_files.items():
+                key = self._path_key(directory)
+                if key in self.finished_directories:
+                    continue
+                videos_finished = all(
+                    self._path_key(path) in self.video_done for path in files["videos"]
+                )
+                images_finished = all(
+                    self._path_key(path) in self.image_done for path in files["images"]
+                )
+                zip_finished = not files["images"] or key in self.zip_done
+                children_finished = all(
+                    child_key in self.finished_directories
+                    for child_key in self.directory_children[key]
+                )
+                if videos_finished and images_finished and zip_finished and children_finished:
+                    self.finished_directories.add(key)
+                    changed = True
+
+        completed = len(self.finished_directories)
+        total = len(self.directory_files)
+        self.directory_progress.update(
+            self.directory_task,
+            completed=completed,
+            count_label=f"{completed}/{total} folders",
+        )
+
+    def _refresh(self):
+        if self.live.is_started:
+            self.live.update(self.render(), refresh=True)
+
+    def _display_path(self, path):
+        return path
 
     @staticmethod
     def _path_key(path):
         return os.path.normcase(os.path.abspath(path))
 
 
-def find_media_files(source_folder):
-    video_files = convert.find_video_files(source_folder)
+def discover_media(source_folder):
+    source_folder = os.path.abspath(source_folder)
+    video_files = [os.path.abspath(path) for path in convert.find_video_files(source_folder)]
     image_files = []
     mogrify_command = img_compress.find_mogrify_command()
     if mogrify_command:
@@ -200,11 +476,46 @@ def find_media_files(source_folder):
             supported_extensions = img_compress.get_supported_image_extensions(
                 mogrify_command
             )
-            image_files = img_compress.find_supported_image_files(
-                source_folder, supported_extensions
-            )
+            image_files = [
+                os.path.abspath(path)
+                for path in img_compress.find_supported_image_files(
+                    source_folder, supported_extensions
+                )
+            ]
         except (OSError, RuntimeError):
             pass
+
+    directory_files = {}
+    for root, dirs, _ in os.walk(source_folder):
+        dirs.sort()
+        directory = os.path.abspath(root)
+        directory_files[directory] = {"videos": [], "images": []}
+    for path in video_files:
+        directory_files.setdefault(
+            os.path.dirname(path), {"videos": [], "images": []}
+        )["videos"].append(path)
+    for path in image_files:
+        directory_files.setdefault(
+            os.path.dirname(path), {"videos": [], "images": []}
+        )["images"].append(path)
+
+    directory_files = dict(
+        sorted(
+            directory_files.items(),
+            key=lambda item: (
+                os.path.relpath(item[0], source_folder) != ".",
+                os.path.relpath(item[0], source_folder).casefold(),
+            ),
+        )
+    )
+    for files in directory_files.values():
+        files["videos"].sort()
+        files["images"].sort()
+    return video_files, image_files, directory_files
+
+
+def find_media_files(source_folder):
+    video_files, image_files, _ = discover_media(source_folder)
     return video_files + image_files
 
 
@@ -216,26 +527,49 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
     with open(file_path, "r", encoding="utf-8") as file:
         paths = [path.strip() for path in file if path.strip()]
 
-    for folder_index, path in enumerate(paths, start=1):
-        media_files = find_media_files(path)
+    for source_index, path in enumerate(paths, start=1):
+        _, _, directory_files = discover_media(path)
         with FolderProgress(
-            console, path, folder_index, len(paths), media_files
+            console,
+            path,
+            source_index,
+            len(paths),
+            directory_files,
         ) as progress:
-            video_converter(
-                path,
-                threads=convert.default_threads(),
-                cpu_quota=convert.DEFAULT_CPU_QUOTA,
-                progress_callback=progress.update,
-            )
-            image_compressor(path, progress_callback=progress.update)
-        console.print(f"Processed: {path}")
+            with redirect_stdout(progress.log_stream), redirect_stderr(
+                progress.log_stream
+            ):
+                try:
+                    video_converter(
+                        path,
+                        threads=convert.default_threads(),
+                        cpu_quota=convert.DEFAULT_CPU_QUOTA,
+                        progress_callback=progress.update,
+                    )
+                except Exception as error:
+                    progress.log(f"Error saat memproses video di {path}: {error}")
+
+                try:
+                    image_compressor(path, progress_callback=progress.update)
+                except Exception as error:
+                    progress.log(f"Error saat memproses gambar di {path}: {error}")
+
+                progress.finish_unreported()
+                progress.log(f"Processed: {path}")
 
 
 def main():
+    console = Console()
     try:
-        process_file("list.txt")
+        process_file("list.txt", console=console)
     except Exception as error:
-        print(f"Error: {error}")
+        console.print(
+            Panel(
+                escape(f"Error: {error}"),
+                title="Process log",
+                border_style="red",
+            )
+        )
 
 
 if __name__ == "__main__":

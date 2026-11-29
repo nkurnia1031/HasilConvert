@@ -2,6 +2,7 @@ import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,41 @@ from media_progress import ProgressEvent
 
 
 class JalanTests(unittest.TestCase):
+    def test_captures_normal_script_output_inside_log_panel(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            media_folder = root / "album"
+            media_folder.mkdir()
+            list_file = root / "list.txt"
+            list_file.write_text(f"{media_folder}\n", encoding="utf-8")
+            console = Console(
+                file=io.StringIO(), force_terminal=False, width=120, record=True
+            )
+
+            def convert_videos(path, progress_callback=None, **kwargs):
+                print("SIMULATED_VIDEO_OUTPUT")
+
+            def compress_images(path, progress_callback=None):
+                print("SIMULATED_IMAGE_OUTPUT")
+
+            leaked_stdout = io.StringIO()
+            leaked_stderr = io.StringIO()
+            with redirect_stdout(leaked_stdout), redirect_stderr(leaked_stderr):
+                jalan.process_file(
+                    str(list_file),
+                    console=console,
+                    video_converter=convert_videos,
+                    image_compressor=compress_images,
+                )
+
+            output = console.export_text()
+            self.assertEqual(leaked_stdout.getvalue(), "")
+            self.assertEqual(leaked_stderr.getvalue(), "")
+            self.assertIn("Process log", output)
+            self.assertIn("SIMULATED_VIDEO_OUTPUT", output)
+            self.assertIn("SIMULATED_IMAGE_OUTPUT", output)
+            self.assertEqual(output.count("SIMULATED_VIDEO_OUTPUT"), 1)
+
     def test_runs_video_converter_before_image_compressor_for_each_folder(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -118,12 +154,139 @@ class JalanTests(unittest.TestCase):
                 )
 
             output = console.export_text()
-            self.assertIn("Folder 1/1", output)
+            self.assertIn("source 1/1", output)
+            self.assertIn("Folders finished", output)
+            self.assertIn("Video files", output)
+            self.assertIn("Photo files", output)
             self.assertIn("album", output)
-            self.assertIn("2/2", output)
-            self.assertIn("clip.mp4", output)
+            self.assertIn("1/1", output)
             self.assertIn("photo.jpg", output)
             self.assertIn("ZIP", output)
+
+    def test_tracks_nested_directories_separately_and_shows_absolute_active_path(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            media_folder = root / "album"
+            active_folder = media_folder / "nested" / "active"
+            active_folder.mkdir(parents=True)
+            video_files = [active_folder / f"clip-{index}.mp4" for index in range(1, 6)]
+            image_files = [active_folder / f"photo-{index}.jpg" for index in range(1, 4)]
+            for path in video_files + image_files:
+                path.write_bytes(b"media")
+
+            bin_directory = root / "bin"
+            bin_directory.mkdir()
+            mogrify = bin_directory / "mogrify"
+            mogrify.write_text(
+                "#!/usr/bin/env python3\n"
+                "print(' JPG* JPEG rw- Joint Photographic Experts Group')\n",
+                encoding="utf-8",
+            )
+            mogrify.chmod(0o755)
+
+            list_file = root / "list.txt"
+            list_file.write_text(f"{media_folder}\n", encoding="utf-8")
+            console = Console(
+                file=io.StringIO(), force_terminal=False, width=180, record=True
+            )
+
+            def convert_videos(path, progress_callback=None, **kwargs):
+                for video_path in video_files:
+                    progress_callback(
+                        ProgressEvent(str(video_path), "video", "completed", percent=100)
+                    )
+
+            def compress_images(path, progress_callback=None):
+                for image_path in image_files:
+                    progress_callback(
+                        ProgressEvent(str(image_path), "image", "completed", percent=100)
+                    )
+                progress_callback(
+                    ProgressEvent(
+                        str(image_files[-1]),
+                        "zip",
+                        "completed",
+                        percent=100,
+                        completed=len(image_files),
+                        total=len(image_files),
+                    )
+                )
+
+            with patch.dict(
+                os.environ,
+                {"PATH": f"{bin_directory}{os.pathsep}{os.environ['PATH']}"},
+            ):
+                jalan.process_file(
+                    str(list_file),
+                    console=console,
+                    video_converter=convert_videos,
+                    image_compressor=compress_images,
+                )
+
+            output = console.export_text()
+            self.assertIn("Folders finished", output)
+            self.assertIn("Folder 3/3", output)
+            self.assertIn("3/3", output)
+            self.assertIn("Video files", output)
+            self.assertIn("Photo files", output)
+            self.assertIn("5/5", output)
+            self.assertIn("3/3", output)
+            self.assertIn(str(image_files[-1]), output)
+
+    def test_shows_video_and_photo_totals_for_active_folder_during_video_stage(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            media_folder = root / "album"
+            media_folder.mkdir()
+            video_files = [media_folder / f"clip-{index}.mp4" for index in range(10)]
+            image_files = [media_folder / f"photo-{index}.jpg" for index in range(100)]
+            for path in video_files + image_files:
+                path.write_bytes(b"media")
+
+            bin_directory = root / "bin"
+            bin_directory.mkdir()
+            mogrify = bin_directory / "mogrify"
+            mogrify.write_text(
+                "#!/usr/bin/env python3\n"
+                "print(' JPG* JPEG rw- Joint Photographic Experts Group')\n",
+                encoding="utf-8",
+            )
+            mogrify.chmod(0o755)
+
+            list_file = root / "list.txt"
+            list_file.write_text(f"{media_folder}\n", encoding="utf-8")
+            observations = []
+
+            def convert_videos(path, progress_callback=None, **kwargs):
+                for video_path in video_files[:5]:
+                    progress_callback(
+                        ProgressEvent(
+                            str(video_path), "video", "completed", percent=100
+                        )
+                    )
+                dashboard = progress_callback.__self__
+                observations.append(
+                    (
+                        dashboard.video_progress.tasks[0].fields["count_label"],
+                        dashboard.image_progress.tasks[0].fields["count_label"],
+                    )
+                )
+
+            def compress_images(path, progress_callback=None):
+                return 0
+
+            with patch.dict(
+                os.environ,
+                {"PATH": f"{bin_directory}{os.pathsep}{os.environ['PATH']}"},
+            ):
+                jalan.process_file(
+                    str(list_file),
+                    console=Console(file=io.StringIO(), force_terminal=False),
+                    video_converter=convert_videos,
+                    image_compressor=compress_images,
+                )
+
+            self.assertEqual(observations, [("5/10 files", "0/100 files")])
 
     def test_counts_recode_marked_media_as_skipped_items(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -152,11 +315,13 @@ class JalanTests(unittest.TestCase):
             )
 
             def convert_videos(path, progress_callback=None, **kwargs):
+                print(f"Skipped video: {video_file}")
                 progress_callback(
                     ProgressEvent(str(video_file), "video", "skipped", percent=100)
                 )
 
             def compress_images(path, progress_callback=None):
+                print(f"Skipped image: {image_file}")
                 progress_callback(
                     ProgressEvent(str(image_file), "image", "skipped", percent=100)
                 )
@@ -188,9 +353,10 @@ class JalanTests(unittest.TestCase):
                 )
 
             output = console.export_text()
-            self.assertIn("2/2", output)
-            self.assertIn("Skipped video: clip_recode.mp4", output)
-            self.assertIn("Skipped image: photo_recode.jpg", output)
+            self.assertIn("1/1 files", output)
+            self.assertIn("Folders finished", output)
+            self.assertIn(f"Skipped video: {video_file}", output)
+            self.assertIn(f"Skipped image: {image_file}", output)
 
 
 if __name__ == "__main__":
