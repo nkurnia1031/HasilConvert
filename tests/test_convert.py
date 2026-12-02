@@ -338,6 +338,32 @@ class ConvertTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual(events[-1].status, "skipped")
 
+    def test_skips_before_full_encode_when_sample_predicts_less_than_40_percent_savings(self):
+        self.source.write_bytes(b"a" * 1_000_000)
+        encode_calls = []
+
+        def encode(command, **kwargs):
+            encode_calls.append(command)
+            Path(command[-1]).write_bytes(b"b" * 35_000)
+            return 0
+
+        events = []
+        with patch.object(convert, "detect_gpu", return_value=None), patch.object(
+            convert, "get_video_duration", return_value=100.0
+        ), patch.object(
+            convert, "run_limited", side_effect=encode
+        ):
+            result = convert.convert_ts_to_mp4(
+                str(self.source), cpu_quota=None, progress_callback=events.append
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(len(encode_calls), 1)
+        self.assertIn("-t", encode_calls[0])
+        self.assertTrue(self.source.exists())
+        self.assertFalse(self.output.exists())
+        self.assertEqual(events[-1].status, "skipped")
+
 
 if __name__ == "__main__":
     unittest.main()

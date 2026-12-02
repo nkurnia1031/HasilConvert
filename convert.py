@@ -5,6 +5,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -532,36 +533,42 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
 
         use_nvenc = use_gpu and gpu_info["backend"] == "nvenc"
 
-        def _build_encode_command(cuda_mode="cpu_decode"):
+        def _build_encode_command(cuda_mode="cpu_decode", output_path=mp4_file,
+                                  sample_start=None, sample_seconds=None,
+                                  with_progress=True):
             if use_gpu:
                 input_args, video_args = _build_gpu_video_args(
                     gpu_info, cuda_mode=cuda_mode
                 )
-                cmd = [
-                    "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
-                    *input_args,
-                    "-i", ts_file,
-                    *video_args,
-                    "-c:a", "aac",
-                ]
+                cmd = ["ffmpeg", "-y", "-nostdin", "-fflags", "+genpts", *input_args]
+                if sample_start is not None:
+                    cmd.extend(["-ss", f"{sample_start:.2f}"])
+                cmd.extend(["-i", ts_file])
+                if sample_seconds is not None:
+                    cmd.extend(["-t", f"{sample_seconds:.2f}"])
+                cmd.extend([*video_args, "-c:a", "aac"])
             else:
                 # Konversi (dibatasi thread + prioritas rendah + quota CPU opsional)
-                cmd = [
-                    "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
-                    "-threads", str(threads),
-                    "-i", ts_file,
+                cmd = ["ffmpeg", "-y", "-nostdin", "-fflags", "+genpts", "-threads", str(threads)]
+                if sample_start is not None:
+                    cmd.extend(["-ss", f"{sample_start:.2f}"])
+                cmd.extend(["-i", ts_file])
+                if sample_seconds is not None:
+                    cmd.extend(["-t", f"{sample_seconds:.2f}"])
+                cmd.extend([
                     "-c:v", "libx265", "-preset", "veryfast",
                     "-x265-params", f"pools={threads}:frame-threads=1:log-level=error",
                     "-vf", "scale=-2:720", "-crf", "23",
                     "-c:a", "aac",
-                ]
-            if progress_callback is not None:
+                ])
+            if with_progress and progress_callback is not None:
                 cmd.extend(["-progress", "pipe:1", "-stats_period", "0.25", "-nostats"])
-            cmd.append(mp4_file)
+            cmd.append(output_path)
             return cmd
 
+        source_size = os.path.getsize(ts_file)
         duration = None
-        if progress_callback is not None:
+        if progress_callback is not None or source_size > 1024:
             duration = get_video_duration(ts_file, low_priority=low_priority)
 
         def report_seconds(seconds):
@@ -584,6 +591,45 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
             modes = ["full", "nvdec", "cpu_decode"] if _has_scale_cuda() else ["nvdec", "cpu_decode"]
         else:
             modes = ["cpu_decode"]
+
+        if source_size > 1024 and duration and duration >= 10.0:
+            sample_seconds = 5.0
+            sample_start = min(duration * 0.25, max(0.0, duration - sample_seconds))
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+                sample_path = tmp.name
+            try:
+                sample_rc = 1
+                for mode in modes:
+                    sample_cmd = _build_encode_command(
+                        cuda_mode=mode,
+                        output_path=sample_path,
+                        sample_start=sample_start,
+                        sample_seconds=sample_seconds,
+                        with_progress=False,
+                    )
+                    sample_rc = run_limited(
+                        sample_cmd,
+                        cpu_quota=cpu_quota,
+                        threads=threads,
+                        progress_callback=None,
+                        low_priority=low_priority,
+                    )
+                    if sample_rc == 0:
+                        modes = [mode]
+                        break
+                if sample_rc == 0 and os.path.isfile(sample_path):
+                    sample_size = os.path.getsize(sample_path)
+                    predicted_size = sample_size * (duration / sample_seconds)
+                    if predicted_size > source_size * 0.60:
+                        print(
+                            f"Dilewati: prediksi hasil tidak lebih kecil 40% dari asalnya "
+                            f"(~{int(predicted_size)} vs {source_size} bytes)."
+                        )
+                        emit_progress(progress_callback, ts_file, "video", "skipped", percent=100)
+                        return True
+            finally:
+                if os.path.exists(sample_path):
+                    os.remove(sample_path)
 
         rc = 1
         for mode in modes:
