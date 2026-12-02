@@ -555,12 +555,6 @@ def is_colab():
 class PlainFolderProgress:
     """Plain line-by-line progress logger for Google Colab and non-TTY outputs."""
 
-    _STATUS_LABELS = {
-        "completed": "selesai",
-        "skipped": "dilewati",
-        "failed": "gagal",
-    }
-
     def __init__(self, source_folder, source_index, source_total, directory_files):
         self.source_folder = os.path.abspath(source_folder)
         self.source_index = source_index
@@ -568,18 +562,18 @@ class PlainFolderProgress:
         self.directory_files = directory_files
         self._stdout = sys.stdout
         self._lock = threading.Lock()
-        self._last_bucket = {}
-        self._totals = {
-            "video": sum(len(v["videos"]) for v in directory_files.values()),
-            "image": sum(len(v["images"]) for v in directory_files.values()),
-            "zip": sum(1 for v in directory_files.values() if v["images"]),
-        }
-        self._seen = {"video": {}, "image": {}, "zip": {}}
+        self._total_videos = sum(len(v["videos"]) for v in directory_files.values())
+        self._total_images = sum(len(v["images"]) for v in directory_files.values())
+        self._total = self._total_videos + self._total_images
+        self._done = 0
+        self._skipped = 0
+        self._failed = 0
+        self._counted = set()
 
     def __enter__(self):
         print(
             f"[{self.source_index}/{self.source_total}] Memproses "
-            f"(video: {self._totals['video']}, gambar: {self._totals['image']})",
+            f"(video: {self._total_videos}, gambar: {self._total_images})",
             file=self._stdout,
             flush=True,
         )
@@ -596,28 +590,27 @@ class PlainFolderProgress:
         pass
 
     def update(self, event):
-        stage = event.stage
+        if event.stage not in ("video", "image"):
+            return
+        if event.status not in TERMINAL_STATUSES:
+            return
+        key = (event.stage, event.path)
         with self._lock:
-            seen = self._seen.setdefault(stage, {})
-            if event.path not in seen:
-                seen[event.path] = len(seen) + 1
-            idx = seen[event.path]
-            total = self._totals.get(stage, 0)
-            counter = f"{idx}/{total}" if total else str(idx)
-
-            if event.status == "started":
-                self._last_bucket[event.path] = 0
-                print(f"[{stage}] {counter}: mulai", file=self._stdout, flush=True)
-            elif event.status == "progress":
-                if event.percent is not None:
-                    bucket = int(event.percent // 25) * 25
-                    if bucket >= 25 and bucket > self._last_bucket.get(event.path, 0):
-                        self._last_bucket[event.path] = bucket
-                        print(f"[{stage}] {counter}: {bucket}%", file=self._stdout, flush=True)
-            elif event.status in TERMINAL_STATUSES:
-                self._last_bucket.pop(event.path, None)
-                status_text = self._STATUS_LABELS.get(event.status, event.status)
-                print(f"[{stage}] {counter}: {status_text}", file=self._stdout, flush=True)
+            if key in self._counted:
+                return
+            self._counted.add(key)
+            if event.status == "completed":
+                self._done += 1
+            elif event.status == "skipped":
+                self._skipped += 1
+            elif event.status == "failed":
+                self._failed += 1
+            processed = self._done + self._skipped + self._failed
+            print(
+                f"proses {processed}/{self._total} skipped:{self._skipped} done:{self._done}",
+                file=self._stdout,
+                flush=True,
+            )
 
 
 def discover_media(source_folder):

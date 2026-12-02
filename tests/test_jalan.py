@@ -363,16 +363,17 @@ class JalanTests(unittest.TestCase):
             root = Path(temporary_directory)
             media_folder = root / "album"
             media_folder.mkdir()
-            video_file = media_folder / "clip.mp4"
-            video_file.write_bytes(b"video")
+            video_one = media_folder / "clip1.mp4"
+            video_two = media_folder / "clip2.mp4"
+            video_one.write_bytes(b"video1")
+            video_two.write_bytes(b"video2")
             list_file = root / "list.txt"
             list_file.write_text(f"{media_folder}\n", encoding="utf-8")
 
             def convert_videos(path, progress_callback=None, **kwargs):
-                progress_callback(ProgressEvent(str(video_file), "video", "started", percent=0))
-                progress_callback(ProgressEvent(str(video_file), "video", "progress", percent=30))
-                progress_callback(ProgressEvent(str(video_file), "video", "progress", percent=55))
-                progress_callback(ProgressEvent(str(video_file), "video", "completed", percent=100))
+                progress_callback(ProgressEvent(str(video_one), "video", "started", percent=0))
+                progress_callback(ProgressEvent(str(video_one), "video", "completed", percent=100))
+                progress_callback(ProgressEvent(str(video_two), "video", "skipped", percent=100))
 
             def compress_images(path, progress_callback=None):
                 pass
@@ -386,13 +387,11 @@ class JalanTests(unittest.TestCase):
                 )
 
             output = captured.getvalue()
-            self.assertIn("[1/1] Memproses (video: 1, gambar: 0)", output)
-            self.assertIn("[video] 1/1: mulai", output)
-            self.assertIn("[video] 1/1: 25%", output)
-            self.assertIn("[video] 1/1: 50%", output)
-            self.assertIn("[video] 1/1: selesai", output)
+            self.assertIn("[1/1] Memproses (video: 2, gambar: 0)", output)
+            self.assertIn("proses 1/2 skipped:0 done:1", output)
+            self.assertIn("proses 2/2 skipped:1 done:1", output)
             self.assertIn("Selesai [1/1]", output)
-            self.assertNotIn("clip.mp4", output)
+            self.assertNotIn("clip1.mp4", output)
             self.assertNotIn("╭", output)
 
 
