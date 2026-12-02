@@ -1,9 +1,40 @@
 import os
 import re
+import sys
+import shutil
 import argparse
 import subprocess
 
-import deps
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    import deps
+except ModuleNotFoundError:
+    deps = None
+
+
+def _ensure_extract_dependencies():
+    if deps is not None:
+        return deps.ensure_dependencies(["7z", "unar"])
+    missing = [
+        ("p7zip-full" if tool == "7z" else tool)
+        for tool in ("7z", "unar")
+        if not shutil.which(tool)
+    ]
+    if not missing:
+        return True
+    if shutil.which("apt-get"):
+        prefix = (
+            [shutil.which("sudo")]
+            if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo")
+            else []
+        )
+        print(f"Dependensi belum terpasang ({', '.join(missing)}). Menjalankan instalasi...")
+        subprocess.run(prefix + ["apt-get", "update"])
+        return subprocess.run(prefix + ["apt-get", "install", "-y"] + missing).returncode == 0
+    return False
 
 
 def get_folder_password(folder):
@@ -258,7 +289,7 @@ def main():
     parser.add_argument('-p', '--password')
 
     args = parser.parse_args()
-    deps.ensure_dependencies(["7z", "unar"])
+    _ensure_extract_dependencies()
     scan_directory(args.dir, args.password)
 
 
