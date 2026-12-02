@@ -300,6 +300,8 @@ class ConvertTests(unittest.TestCase):
 
         gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
         with patch.object(convert, "detect_gpu", return_value=gpu_info), patch.object(
+            convert, "_has_scale_cuda", return_value=True
+        ), patch.object(
             convert, "run_limited", side_effect=encode
         ), patch.object(convert.subprocess, "run", side_effect=verify):
             convert.convert_all_ts_files(str(self.folder))

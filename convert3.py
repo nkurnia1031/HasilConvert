@@ -144,28 +144,44 @@ def detect_gpu():
     return None
 
 
-def _build_gpu_video_args(gpu_info, full_cuda=False):
+def _has_scale_cuda():
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-filters"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        return result.returncode == 0 and "scale_cuda" in result.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _build_gpu_video_args(gpu_info, cuda_mode="full"):
     backend = gpu_info["backend"]
     encoder = gpu_info["encoder"]
     scale_filter = "scale=-2:'min(1080,ih)'"
     if backend == "nvenc":
-        if full_cuda:
+        nvenc_opts = [
+            "-c:v", encoder, "-preset", "fast",
+            "-rc", "vbr", "-cq", "18", "-b:v", "0",
+            "-rc-lookahead", "32",
+        ]
+        if cuda_mode == "full":
             return (
                 ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
-                [
-                    "-vf", "scale_cuda=-2:'min(1080,ih)'",
-                    "-c:v", encoder, "-preset", "fast",
-                    "-rc", "vbr", "-cq", "18", "-b:v", "0",
-                ],
+                ["-vf", "scale_cuda=-2:'min(1080,ih)'", *nvenc_opts],
             )
-        return (
-            [],
-            [
-                "-c:v", encoder, "-preset", "fast",
-                "-rc", "vbr", "-cq", "18", "-b:v", "0",
-                "-vf", scale_filter, "-pix_fmt", "yuv420p",
-            ],
-        )
+        if cuda_mode == "nvdec":
+            return (
+                ["-hwaccel", "cuda"],
+                [*nvenc_opts, "-vf", scale_filter, "-pix_fmt", "yuv420p"],
+            )
+        return ([], [*nvenc_opts, "-vf", scale_filter, "-pix_fmt", "yuv420p"])
     if backend == "vaapi":
         device = gpu_info.get("device", "/dev/dri/renderD128")
         return ["-vaapi_device", device], ["-vf", f"{scale_filter},format=nv12,hwupload", "-c:v", encoder, "-qp", "18"]
@@ -272,10 +288,10 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
 
         use_nvenc = use_gpu and gpu_info["backend"] == "nvenc"
 
-        def _build_encode_command(full_cuda=False):
+        def _build_encode_command(cuda_mode="cpu_decode"):
             if use_gpu:
                 input_args, video_args = _build_gpu_video_args(
-                    gpu_info, full_cuda=full_cuda
+                    gpu_info, cuda_mode=cuda_mode
                 )
                 return [
                     "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
@@ -300,19 +316,21 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 mp4_file,
             ]
 
-        rc = run_limited(
-            _build_encode_command(full_cuda=use_nvenc),
-            cpu_quota=cpu_quota,
-            threads=threads,
-            low_priority=low_priority,
-        )
-        if rc != 0 and use_nvenc:
+        if use_nvenc:
+            modes = ["full", "nvdec", "cpu_decode"] if _has_scale_cuda() else ["nvdec", "cpu_decode"]
+        else:
+            modes = ["cpu_decode"]
+
+        rc = 1
+        for mode in modes:
             rc = run_limited(
-                _build_encode_command(full_cuda=False),
+                _build_encode_command(cuda_mode=mode),
                 cpu_quota=cpu_quota,
                 threads=threads,
                 low_priority=low_priority,
             )
+            if rc == 0:
+                break
 
         if rc != 0:
             print(f"Gagal konversi {ts_file} (ffmpeg code {rc}).")
@@ -362,7 +380,7 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
             cpu_quota = None
             pause = 0
             if workers is None:
-                workers = 3 if gpu_info["backend"] == "nvenc" else 1
+                workers = 6 if gpu_info["backend"] == "nvenc" else 1
         elif workers is None:
             workers = 1
 
