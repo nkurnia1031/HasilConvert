@@ -192,6 +192,95 @@ class ConvertTests(unittest.TestCase):
         )
         self.assertEqual(progress_events[-1].status, "completed")
 
+    def test_gpu_mode_uses_gpu_encoder_and_removes_limits(self):
+        recorded = {}
+
+        def encode(command, **kwargs):
+            recorded["command"] = command
+            recorded["kwargs"] = kwargs
+            Path(command[-1]).write_bytes(b"gpu encoded video")
+            return 0
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe":
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.object(convert, "detect_gpu", return_value=gpu_info), patch.object(
+            convert, "run_limited", side_effect=encode
+        ), patch.object(convert.subprocess, "run", side_effect=verify):
+            self.assertEqual(convert.default_threads(), 0)
+            self.assertIsNone(convert.default_cpu_quota())
+            convert.convert_all_ts_files(
+                str(self.folder), threads=1, pause=10, cpu_quota=80
+            )
+
+        self.assertFalse(self.source.exists())
+        self.assertTrue(self.output.is_file())
+        self.assertIn("hevc_nvenc", recorded["command"])
+        self.assertNotIn("libx265", recorded["command"])
+        self.assertNotIn("-threads", recorded["command"])
+        self.assertNotIn("-x265-params", recorded["command"])
+        self.assertIsNone(recorded["kwargs"]["cpu_quota"])
+        self.assertFalse(recorded["kwargs"]["low_priority"])
+
+    def test_gpu_utils_detects_nvenc_when_nvidia_smi_and_encoder_exist(self):
+        import gpu_utils
+
+        def fake_which(name):
+            if name in ("nvidia-smi", "ffmpeg"):
+                return f"/usr/bin/{name}"
+            return None
+
+        def fake_run(cmd, **kwargs):
+            if "nvidia-smi" in cmd[0]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="GPU 0: NVIDIA T4\n", stderr=""
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=" V..... hevc_nvenc NVIDIA NVENC hevc encoder\n",
+                stderr="",
+            )
+
+        with patch.object(gpu_utils.shutil, "which", side_effect=fake_which), patch.object(
+            gpu_utils.subprocess, "run", side_effect=fake_run
+        ):
+            detected = gpu_utils.detect_gpu("hevc")
+
+        self.assertEqual(detected, {"backend": "nvenc", "encoder": "hevc_nvenc"})
+
+    def test_convert3_gpu_mode_uses_h264_nvenc_without_limits(self):
+        import convert3
+
+        recorded = {}
+
+        def encode(command, **kwargs):
+            recorded["command"] = command
+            recorded["kwargs"] = kwargs
+            Path(command[-1]).write_bytes(b"x" * (120 * 1024))
+            return 0
+
+        def verify(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        gpu_info = {"backend": "nvenc", "encoder": "h264_nvenc"}
+        with patch.object(convert3, "detect_gpu", return_value=gpu_info), patch.object(
+            convert3, "run_limited", side_effect=encode
+        ), patch.object(convert3.subprocess, "run", side_effect=verify):
+            convert3.convert_ts_to_mp4(str(self.source), threads=1, cpu_quota=80)
+
+        self.assertFalse(self.source.exists())
+        self.assertIn("h264_nvenc", recorded["command"])
+        self.assertNotIn("libx264", recorded["command"])
+        self.assertNotIn("-threads", recorded["command"])
+        self.assertIsNone(recorded["kwargs"]["cpu_quota"])
+        self.assertFalse(recorded["kwargs"]["low_priority"])
+
 
 if __name__ == "__main__":
     unittest.main()

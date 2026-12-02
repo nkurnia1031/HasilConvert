@@ -3,12 +3,23 @@ import threading
 from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
 
-from rich.console import Console, Group
-from rich.live import Live
-from rich.markup import escape
-from rich.panel import Panel
-from rich.progress import BarColumn, Column, Progress, SpinnerColumn, TextColumn
-from rich.text import Text
+import deps
+
+try:
+    from rich.console import Console, Group
+    from rich.live import Live
+    from rich.markup import escape
+    from rich.panel import Panel
+    from rich.progress import BarColumn, Column, Progress, SpinnerColumn, TextColumn
+    from rich.text import Text
+except ImportError:
+    deps.ensure_python_dependencies()
+    from rich.console import Console, Group
+    from rich.live import Live
+    from rich.markup import escape
+    from rich.panel import Panel
+    from rich.progress import BarColumn, Column, Progress, SpinnerColumn, TextColumn
+    from rich.text import Text
 
 import convert
 import img_compress
@@ -543,7 +554,7 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
                     video_converter(
                         path,
                         threads=convert.default_threads(),
-                        cpu_quota=convert.DEFAULT_CPU_QUOTA,
+                        cpu_quota=convert.default_cpu_quota(),
                         progress_callback=progress.update,
                     )
                 except Exception as error:
@@ -559,6 +570,7 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
 
 
 def main():
+    deps.ensure_dependencies(["ffmpeg", "ffprobe", "imagemagick"])
     console = Console()
     try:
         process_file("list.txt", console=console)

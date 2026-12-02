@@ -8,6 +8,7 @@ import tempfile
 import zipfile
 from typing import Optional
 
+import deps
 from media_progress import ProgressCallback, emit_progress
 
 
@@ -415,6 +416,7 @@ def main():
     )
     parser.add_argument("source_folder", help="folder containing images to process")
     args = parser.parse_args()
+    deps.ensure_dependencies(["imagemagick"])
     return compress_images(args.source_folder)
 
 

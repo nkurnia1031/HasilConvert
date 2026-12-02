@@ -3,6 +3,8 @@ import re
 import argparse
 import subprocess
 
+import deps
+
 
 def get_folder_password(folder):
     abs_folder = os.path.abspath(folder)
@@ -256,6 +258,7 @@ def main():
     parser.add_argument('-p', '--password')
 
     args = parser.parse_args()
+    deps.ensure_dependencies(["7z", "unar"])
     scan_directory(args.dir, args.password)
 
 

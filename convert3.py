@@ -6,6 +6,9 @@ import shutil
 import argparse
 import subprocess
 
+import deps
+import gpu_utils
+
 VIDEO_EXT = (".mp4", ".avi", ".mov", ".wmv", ".mkv", ".ts", ".m4v")
 IS_WINDOWS = os.name == "nt"
 
@@ -14,8 +17,20 @@ DEFAULT_THREADS = 1
 DEFAULT_CPU_QUOTA = 80
 
 
+def detect_gpu():
+    return gpu_utils.detect_gpu("h264")
+
+
 def default_threads():
+    if detect_gpu():
+        return 0
     return DEFAULT_THREADS
+
+
+def default_cpu_quota():
+    if detect_gpu():
+        return None
+    return DEFAULT_CPU_QUOTA
 
 
 def low_priority_kwargs():
@@ -29,7 +44,7 @@ def is_root():
     return not IS_WINDOWS and os.geteuid() == 0
 
 
-def run_limited(cmd, cpu_quota=None, threads=1):
+def run_limited(cmd, cpu_quota=None, threads=1, low_priority=True):
     """
     Jalankan cmd dengan batas CPU (cpu_quota = persen dari SATU core,
     sama seperti systemd CPUQuota / cpulimit; 80 = 0.8 core).
@@ -39,7 +54,7 @@ def run_limited(cmd, cpu_quota=None, threads=1):
     - Windows / tanpa quota : tanpa batas selain thread + prioritas
     Return: returncode.
     """
-    kwargs = low_priority_kwargs()
+    kwargs = low_priority_kwargs() if low_priority else {}
 
     if not cpu_quota:
         return subprocess.run(cmd, **kwargs).returncode
@@ -82,25 +97,56 @@ def run_limited(cmd, cpu_quota=None, threads=1):
     return p.returncode
 
 
-def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None):
-    threads = threads or default_threads()
+def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
+                      gpu=None):
+    gpu_info = detect_gpu() if gpu is None else (gpu or None)
+    use_gpu = bool(gpu_info)
+    if use_gpu:
+        threads = 0
+        cpu_quota = None
+        low_priority = False
+    else:
+        threads = threads if threads is not None else default_threads()
+        low_priority = True
+
     try:
         base_name, _ = os.path.splitext(ts_file)
         mp4_file = f"{base_name}_{suffix}.mp4"
 
-        # Konversi (dibatasi thread + prioritas rendah + quota CPU opsional)
-        rc = run_limited([
-            "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
-            "-threads", str(threads),
-            "-i", ts_file,
-            "-c:v", "libx264", "-preset", "veryfast",
-            "-vf", "scale=-2:'min(1080,ih)'",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "copy",
-            "-movflags", "+faststart",
-            mp4_file,
-        ], cpu_quota=cpu_quota, threads=threads)
+        if use_gpu:
+            input_args, video_args = gpu_utils.build_gpu_video_args(
+                gpu_info, codec="h264"
+            )
+            command = [
+                "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
+                *input_args,
+                "-i", ts_file,
+                *video_args,
+                "-c:a", "copy",
+                "-movflags", "+faststart",
+                mp4_file,
+            ]
+        else:
+            # Konversi (dibatasi thread + prioritas rendah + quota CPU opsional)
+            command = [
+                "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
+                "-threads", str(threads),
+                "-i", ts_file,
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-vf", "scale=-2:'min(1080,ih)'",
+                "-crf", "18",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "copy",
+                "-movflags", "+faststart",
+                mp4_file,
+            ]
+
+        rc = run_limited(
+            command,
+            cpu_quota=cpu_quota,
+            threads=threads,
+            low_priority=low_priority,
+        )
 
         if rc != 0:
             print(f"Gagal konversi {ts_file} (ffmpeg code {rc}).")
@@ -112,11 +158,15 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None):
             return
 
         # Verifikasi file hasil dengan decode penuh ke null
+        check_command = ["ffmpeg", "-v", "error", "-nostdin"]
+        if not use_gpu:
+            check_command.extend(["-threads", "1"])
+        check_command.extend(["-i", mp4_file, "-f", "null", "-"])
+        check_kwargs = low_priority_kwargs() if low_priority else {}
         check = subprocess.run(
-            ["ffmpeg", "-v", "error", "-nostdin", "-threads", "1",
-             "-i", mp4_file, "-f", "null", "-"],
+            check_command,
             stderr=subprocess.PIPE,
-            **low_priority_kwargs(),
+            **check_kwargs,
         )
         if check.returncode == 0 and not check.stderr:
             os.remove(ts_file)
@@ -131,6 +181,16 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None):
 def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                          pause=0, cpu_quota=None):
     try:
+        gpu_info = detect_gpu()
+        if gpu_info:
+            print(
+                f"GPU terdeteksi ({gpu_info['backend']}: {gpu_info['encoder']}); "
+                "konversi menggunakan GPU tanpa pembatasan."
+            )
+            threads = 0
+            cpu_quota = None
+            pause = 0
+
         for root, dirs, files in os.walk(source_folder):
             for f in files:
                 if not f.lower().endswith(VIDEO_EXT):
@@ -139,7 +199,13 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                     print("skipped:", f)
                     continue
                 print(f)
-                convert_ts_to_mp4(os.path.join(root, f), suffix, threads, cpu_quota)
+                convert_ts_to_mp4(
+                    os.path.join(root, f),
+                    suffix,
+                    threads,
+                    cpu_quota,
+                    gpu=gpu_info or False,
+                )
                 # Jeda antar file supaya CPU sempat turun
                 if pause > 0:
                     time.sleep(pause)
@@ -148,18 +214,23 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Konversi video ke HEVC 720p")
+    parser = argparse.ArgumentParser(description="Konversi video ke H.264 1080p")
     parser.add_argument("source_folder")
-    parser.add_argument("-t", "--threads", type=int, default=default_threads(),
-                        help=f"jumlah thread ffmpeg (default: {DEFAULT_THREADS})")
-    parser.add_argument("-q", "--cpu-quota", type=int, default=DEFAULT_CPU_QUOTA,
-                        help=f"batas CPU dalam %% dari SATU core (default: {DEFAULT_CPU_QUOTA}; 0 = tanpa batas)")
+    parser.add_argument("-t", "--threads", type=int, default=None,
+                        help=f"jumlah thread ffmpeg (default CPU: {DEFAULT_THREADS}; GPU: tanpa batas)")
+    parser.add_argument("-q", "--cpu-quota", type=int, default=None,
+                        help=f"batas CPU dalam %% dari SATU core (default CPU: {DEFAULT_CPU_QUOTA}; GPU/0: tanpa batas)")
     parser.add_argument("-p", "--pause", type=float, default=0,
                         help="jeda antar file dalam detik (default: 0)")
     parser.add_argument("-s", "--suffix", default="recode")
     args = parser.parse_args()
-    if args.cpu_quota <= 0:
-        args.cpu_quota = None
 
-    convert_all_ts_files(args.source_folder, args.suffix, args.threads,
-                         args.pause, args.cpu_quota)
+    deps.ensure_dependencies(["ffmpeg", "ffprobe"])
+
+    threads = args.threads if args.threads is not None else default_threads()
+    cpu_quota = args.cpu_quota if args.cpu_quota is not None else default_cpu_quota()
+    if cpu_quota is not None and cpu_quota <= 0:
+        cpu_quota = None
+
+    convert_all_ts_files(args.source_folder, args.suffix, threads,
+                         args.pause, cpu_quota)
