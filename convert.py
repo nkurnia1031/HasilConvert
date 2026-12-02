@@ -180,9 +180,8 @@ def _build_gpu_video_args(gpu_info, cuda_mode="full"):
     encoder = gpu_info["encoder"]
     if backend == "nvenc":
         nvenc_opts = [
-            "-c:v", encoder, "-preset", "slow",
+            "-c:v", encoder, "-preset", "fast",
             "-rc", "vbr", "-cq", "30", "-b:v", "0",
-            "-spatial-aq", "1",
         ]
         if cuda_mode == "full":
             return (
@@ -639,7 +638,7 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
             cpu_quota = None
             pause = 0
             if workers is None:
-                workers = 6 if gpu_info["backend"] == "nvenc" else 1
+                workers = 8 if gpu_info["backend"] == "nvenc" else 1
         elif workers is None:
             workers = 1
 
@@ -699,7 +698,7 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--pause", type=float, default=0,
                         help="jeda antar file dalam detik (default: 0)")
     parser.add_argument("-w", "--workers", type=int, default=None,
-                        help="jumlah proses paralel (default NVENC: 6; lainnya: 1)")
+                        help="jumlah proses paralel (default NVENC: 8; lainnya: 1)")
     parser.add_argument("-b", "--background", action="store_true",
                         help="jalankan di background dan tulis log ke convert.log")
     parser.add_argument("-s", "--suffix", default="recode")
