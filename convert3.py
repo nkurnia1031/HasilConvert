@@ -167,9 +167,9 @@ def _build_gpu_video_args(gpu_info, cuda_mode="full"):
     scale_filter = "scale=-2:'min(1080,ih)'"
     if backend == "nvenc":
         nvenc_opts = [
-            "-c:v", encoder, "-preset", "fast",
-            "-rc", "vbr", "-cq", "18", "-b:v", "0",
-            "-rc-lookahead", "32",
+            "-c:v", encoder, "-preset", "slow",
+            "-rc", "vbr", "-cq", "24", "-b:v", "0",
+            "-spatial-aq", "1",
         ]
         if cuda_mode == "full":
             return (
