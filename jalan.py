@@ -743,6 +743,25 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
 
 
 def main():
+    if "--background" in sys.argv or "-b" in sys.argv:
+        child_args = [arg for arg in sys.argv[1:] if arg not in ("--background", "-b")]
+        if "--plain" not in child_args:
+            child_args.append("--plain")
+        log_path = os.path.abspath("jalan.log")
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        with open(log_path, "w", encoding="utf-8") as log_file:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), *child_args],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+        print(f"Berjalan di background (PID {proc.pid}). Log: {log_path}")
+        return
+
     _ensure_dependencies()
     plain = is_colab() or "--plain" in sys.argv
     if plain:

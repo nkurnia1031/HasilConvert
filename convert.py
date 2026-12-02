@@ -699,9 +699,28 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--pause", type=float, default=0,
                         help="jeda antar file dalam detik (default: 0)")
     parser.add_argument("-w", "--workers", type=int, default=None,
-                        help="jumlah proses paralel (default NVENC: 3; lainnya: 1)")
+                        help="jumlah proses paralel (default NVENC: 6; lainnya: 1)")
+    parser.add_argument("-b", "--background", action="store_true",
+                        help="jalankan di background dan tulis log ke convert.log")
     parser.add_argument("-s", "--suffix", default="recode")
     args = parser.parse_args()
+
+    if args.background:
+        child_args = [arg for arg in sys.argv[1:] if arg not in ("--background", "-b")]
+        log_path = os.path.abspath("convert.log")
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        with open(log_path, "w", encoding="utf-8") as log_file:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), *child_args],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+        print(f"Berjalan di background (PID {proc.pid}). Log: {log_path}")
+        raise SystemExit(0)
 
     _ensure_dependencies()
 
