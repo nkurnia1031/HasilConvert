@@ -279,6 +279,36 @@ class ConvertTests(unittest.TestCase):
         self.assertIsNone(recorded["kwargs"]["cpu_quota"])
         self.assertFalse(recorded["kwargs"]["low_priority"])
 
+    def test_nvenc_falls_back_when_full_cuda_fails_and_runs_parallel_workers(self):
+        second_source = self.folder / "second.mp4"
+        second_source.write_bytes(b"second video")
+        commands = []
+
+        def encode(command, **kwargs):
+            commands.append(command)
+            if "-hwaccel_output_format" in command:
+                return 1
+            Path(command[-1]).write_bytes(b"fallback nvenc video")
+            return 0
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe":
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.object(convert, "detect_gpu", return_value=gpu_info), patch.object(
+            convert, "run_limited", side_effect=encode
+        ), patch.object(convert.subprocess, "run", side_effect=verify):
+            convert.convert_all_ts_files(str(self.folder))
+
+        self.assertFalse(self.source.exists())
+        self.assertFalse(second_source.exists())
+        self.assertTrue(any("scale_cuda=-2:720" in cmd for cmd in commands))
+        self.assertTrue(any("scale=-2:720" in cmd for cmd in commands))
+
 
 if __name__ == "__main__":
     unittest.main()

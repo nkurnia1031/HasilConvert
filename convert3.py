@@ -6,6 +6,7 @@ import signal
 import shutil
 import argparse
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 VIDEO_EXT = (".mp4", ".avi", ".mov", ".wmv", ".mkv", ".ts", ".m4v")
 IS_WINDOWS = os.name == "nt"
@@ -143,12 +144,28 @@ def detect_gpu():
     return None
 
 
-def _build_gpu_video_args(gpu_info):
+def _build_gpu_video_args(gpu_info, full_cuda=False):
     backend = gpu_info["backend"]
     encoder = gpu_info["encoder"]
     scale_filter = "scale=-2:'min(1080,ih)'"
     if backend == "nvenc":
-        return [], ["-c:v", encoder, "-preset", "fast", "-cq", "18", "-vf", scale_filter, "-pix_fmt", "yuv420p"]
+        if full_cuda:
+            return (
+                ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+                [
+                    "-vf", "scale_cuda=-2:'min(1080,ih)'",
+                    "-c:v", encoder, "-preset", "fast",
+                    "-rc", "vbr", "-cq", "18", "-b:v", "0",
+                ],
+            )
+        return (
+            [],
+            [
+                "-c:v", encoder, "-preset", "fast",
+                "-rc", "vbr", "-cq", "18", "-b:v", "0",
+                "-vf", scale_filter, "-pix_fmt", "yuv420p",
+            ],
+        )
     if backend == "vaapi":
         device = gpu_info.get("device", "/dev/dri/renderD128")
         return ["-vaapi_device", device], ["-vf", f"{scale_filter},format=nv12,hwupload", "-c:v", encoder, "-qp", "18"]
@@ -253,20 +270,24 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
         base_name, _ = os.path.splitext(ts_file)
         mp4_file = f"{base_name}_{suffix}.mp4"
 
-        if use_gpu:
-            input_args, video_args = _build_gpu_video_args(gpu_info)
-            command = [
-                "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
-                *input_args,
-                "-i", ts_file,
-                *video_args,
-                "-c:a", "copy",
-                "-movflags", "+faststart",
-                mp4_file,
-            ]
-        else:
+        use_nvenc = use_gpu and gpu_info["backend"] == "nvenc"
+
+        def _build_encode_command(full_cuda=False):
+            if use_gpu:
+                input_args, video_args = _build_gpu_video_args(
+                    gpu_info, full_cuda=full_cuda
+                )
+                return [
+                    "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
+                    *input_args,
+                    "-i", ts_file,
+                    *video_args,
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    mp4_file,
+                ]
             # Konversi (dibatasi thread + prioritas rendah + quota CPU opsional)
-            command = [
+            return [
                 "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
                 "-threads", str(threads),
                 "-i", ts_file,
@@ -280,11 +301,18 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
             ]
 
         rc = run_limited(
-            command,
+            _build_encode_command(full_cuda=use_nvenc),
             cpu_quota=cpu_quota,
             threads=threads,
             low_priority=low_priority,
         )
+        if rc != 0 and use_nvenc:
+            rc = run_limited(
+                _build_encode_command(full_cuda=False),
+                cpu_quota=cpu_quota,
+                threads=threads,
+                low_priority=low_priority,
+            )
 
         if rc != 0:
             print(f"Gagal konversi {ts_file} (ffmpeg code {rc}).")
@@ -296,16 +324,24 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
             return
 
         # Verifikasi file hasil dengan decode penuh ke null
-        check_command = ["ffmpeg", "-v", "error", "-nostdin"]
-        if not use_gpu:
-            check_command.extend(["-threads", "1"])
-        check_command.extend(["-i", mp4_file, "-f", "null", "-"])
-        check_kwargs = low_priority_kwargs() if low_priority else {}
-        check = subprocess.run(
-            check_command,
-            stderr=subprocess.PIPE,
-            **check_kwargs,
-        )
+        def _run_decode_check(nvdec):
+            check_command = ["ffmpeg", "-v", "error", "-nostdin"]
+            if nvdec:
+                check_command.extend(["-hwaccel", "cuda"])
+            elif not use_gpu:
+                check_command.extend(["-threads", "1"])
+            check_command.extend(["-i", mp4_file, "-f", "null", "-"])
+            check_kwargs = low_priority_kwargs() if low_priority else {}
+            return subprocess.run(
+                check_command,
+                stderr=subprocess.PIPE,
+                **check_kwargs,
+            )
+
+        check = _run_decode_check(use_nvenc)
+        if (check.returncode != 0 or check.stderr) and use_nvenc:
+            check = _run_decode_check(False)
+
         if check.returncode == 0 and not check.stderr:
             os.remove(ts_file)
             print(f"File {ts_file} dihapus karena sudah berhasil dikonversi.")
@@ -317,18 +353,20 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
 
 
 def convert_all_ts_files(source_folder, suffix="recode", threads=None,
-                         pause=0, cpu_quota=None):
+                         pause=0, cpu_quota=None, workers=None):
     try:
         gpu_info = detect_gpu()
         if gpu_info:
-            print(
-                f"GPU terdeteksi ({gpu_info['backend']}: {gpu_info['encoder']}); "
-                "konversi menggunakan GPU tanpa pembatasan."
-            )
+            print(f"Menggunakan GPU ({gpu_info['encoder']})")
             threads = 0
             cpu_quota = None
             pause = 0
+            if workers is None:
+                workers = 3 if gpu_info["backend"] == "nvenc" else 1
+        elif workers is None:
+            workers = 1
 
+        pending = []
         for root, dirs, files in os.walk(source_folder):
             for f in files:
                 if not f.lower().endswith(VIDEO_EXT):
@@ -336,9 +374,26 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                 if suffix in f:
                     print("skipped:", f)
                     continue
-                print(f)
+                pending.append(os.path.join(root, f))
+
+        if workers > 1 and len(pending) > 1:
+            def _run_one(video_path):
+                print(os.path.basename(video_path))
                 convert_ts_to_mp4(
-                    os.path.join(root, f),
+                    video_path,
+                    suffix,
+                    threads,
+                    cpu_quota,
+                    gpu=gpu_info or False,
+                )
+
+            with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as executor:
+                list(executor.map(_run_one, pending))
+        else:
+            for video_path in pending:
+                print(os.path.basename(video_path))
+                convert_ts_to_mp4(
+                    video_path,
                     suffix,
                     threads,
                     cpu_quota,
@@ -360,6 +415,8 @@ if __name__ == "__main__":
                         help=f"batas CPU dalam %% dari SATU core (default CPU: {DEFAULT_CPU_QUOTA}; GPU/0: tanpa batas)")
     parser.add_argument("-p", "--pause", type=float, default=0,
                         help="jeda antar file dalam detik (default: 0)")
+    parser.add_argument("-w", "--workers", type=int, default=None,
+                        help="jumlah proses paralel (default NVENC: 3; lainnya: 1)")
     parser.add_argument("-s", "--suffix", default="recode")
     args = parser.parse_args()
 
@@ -371,4 +428,4 @@ if __name__ == "__main__":
         cpu_quota = None
 
     convert_all_ts_files(args.source_folder, args.suffix, threads,
-                         args.pause, cpu_quota)
+                         args.pause, cpu_quota, workers=args.workers)
