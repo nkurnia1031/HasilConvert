@@ -386,11 +386,13 @@ class JalanTests(unittest.TestCase):
                 )
 
             output = captured.getvalue()
-            self.assertIn("[1/1]", output)
-            self.assertIn("[video] mulai: clip.mp4", output)
-            self.assertIn("[video] clip.mp4: 25%", output)
-            self.assertIn("[video] clip.mp4: 50%", output)
-            self.assertIn("[video] selesai: clip.mp4", output)
+            self.assertIn("[1/1] Memproses (video: 1, gambar: 0)", output)
+            self.assertIn("[video] 1/1: mulai", output)
+            self.assertIn("[video] 1/1: 25%", output)
+            self.assertIn("[video] 1/1: 50%", output)
+            self.assertIn("[video] 1/1: selesai", output)
+            self.assertIn("Selesai [1/1]", output)
+            self.assertNotIn("clip.mp4", output)
             self.assertNotIn("╭", output)
 
 

@@ -566,15 +566,21 @@ class PlainFolderProgress:
         self.source_index = source_index
         self.source_total = source_total
         self.directory_files = directory_files
+        self._stdout = sys.stdout
         self._lock = threading.Lock()
         self._last_bucket = {}
+        self._totals = {
+            "video": sum(len(v["videos"]) for v in directory_files.values()),
+            "image": sum(len(v["images"]) for v in directory_files.values()),
+            "zip": sum(1 for v in directory_files.values() if v["images"]),
+        }
+        self._seen = {"video": {}, "image": {}, "zip": {}}
 
     def __enter__(self):
-        total_videos = sum(len(v["videos"]) for v in self.directory_files.values())
-        total_images = sum(len(v["images"]) for v in self.directory_files.values())
         print(
-            f"[{self.source_index}/{self.source_total}] {self.source_folder} "
-            f"(video: {total_videos}, gambar: {total_images})",
+            f"[{self.source_index}/{self.source_total}] Memproses "
+            f"(video: {self._totals['video']}, gambar: {self._totals['image']})",
+            file=self._stdout,
             flush=True,
         )
         return self
@@ -584,28 +590,34 @@ class PlainFolderProgress:
 
     def log(self, message):
         with self._lock:
-            print(message, flush=True)
+            print(message, file=self._stdout, flush=True)
 
     def finish_unreported(self):
         pass
 
     def update(self, event):
-        name = os.path.basename(event.path)
-        label = event.stage
+        stage = event.stage
         with self._lock:
+            seen = self._seen.setdefault(stage, {})
+            if event.path not in seen:
+                seen[event.path] = len(seen) + 1
+            idx = seen[event.path]
+            total = self._totals.get(stage, 0)
+            counter = f"{idx}/{total}" if total else str(idx)
+
             if event.status == "started":
                 self._last_bucket[event.path] = 0
-                print(f"[{label}] mulai: {name}", flush=True)
+                print(f"[{stage}] {counter}: mulai", file=self._stdout, flush=True)
             elif event.status == "progress":
                 if event.percent is not None:
                     bucket = int(event.percent // 25) * 25
                     if bucket >= 25 and bucket > self._last_bucket.get(event.path, 0):
                         self._last_bucket[event.path] = bucket
-                        print(f"[{label}] {name}: {bucket}%", flush=True)
+                        print(f"[{stage}] {counter}: {bucket}%", file=self._stdout, flush=True)
             elif event.status in TERMINAL_STATUSES:
                 self._last_bucket.pop(event.path, None)
                 status_text = self._STATUS_LABELS.get(event.status, event.status)
-                print(f"[{label}] {status_text}: {name}", flush=True)
+                print(f"[{stage}] {counter}: {status_text}", file=self._stdout, flush=True)
 
 
 def discover_media(source_folder):
@@ -680,23 +692,25 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
                 len(paths),
                 directory_files,
             ) as progress:
-                try:
-                    video_converter(
-                        path,
-                        threads=convert.default_threads(),
-                        cpu_quota=convert.default_cpu_quota(),
-                        progress_callback=progress.update,
-                    )
-                except Exception as error:
-                    progress.log(f"Error saat memproses video di {path}: {error}")
+                with open(os.devnull, "w", encoding="utf-8") as devnull:
+                    with redirect_stdout(devnull), redirect_stderr(devnull):
+                        try:
+                            video_converter(
+                                path,
+                                threads=convert.default_threads(),
+                                cpu_quota=convert.default_cpu_quota(),
+                                progress_callback=progress.update,
+                            )
+                        except Exception as error:
+                            progress.log(f"Error saat memproses video: {error}")
 
-                try:
-                    image_compressor(path, progress_callback=progress.update)
-                except Exception as error:
-                    progress.log(f"Error saat memproses gambar di {path}: {error}")
+                        try:
+                            image_compressor(path, progress_callback=progress.update)
+                        except Exception as error:
+                            progress.log(f"Error saat memproses gambar: {error}")
 
                 progress.finish_unreported()
-                progress.log(f"Processed: {path}")
+                progress.log(f"Selesai [{source_index}/{len(paths)}]")
         else:
             console = console or Console()
             with FolderProgress(
