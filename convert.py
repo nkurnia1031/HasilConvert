@@ -611,6 +611,16 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
             use_nvdec=use_nvenc,
         )
         if valid:
+            source_size = os.path.getsize(ts_file)
+            recode_size = os.path.getsize(mp4_file)
+            if source_size > 1024 and recode_size > source_size * 0.60:
+                os.remove(mp4_file)
+                print(
+                    f"Dilewati: hasil recode tidak lebih kecil 40% dari asalnya "
+                    f"({recode_size} vs {source_size} bytes)."
+                )
+                emit_progress(progress_callback, ts_file, "video", "skipped", percent=100)
+                return True
             os.remove(ts_file)
             print(f"File {ts_file} dihapus karena sudah berhasil dikonversi.")
             emit_progress(progress_callback, ts_file, "video", "completed", percent=100)

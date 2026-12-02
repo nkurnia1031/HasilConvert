@@ -311,6 +311,33 @@ class ConvertTests(unittest.TestCase):
         self.assertTrue(any("scale_cuda=-2:720" in cmd for cmd in commands))
         self.assertTrue(any("scale=-2:720" in cmd for cmd in commands))
 
+    def test_skips_and_removes_recode_when_not_40_percent_smaller(self):
+        self.source.write_bytes(b"a" * 10000)
+
+        def encode(command, **kwargs):
+            Path(command[-1]).write_bytes(b"b" * 7000)
+            return 0
+
+        def verify(command, **kwargs):
+            if any("ffprobe" in part for part in command):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        events = []
+        with patch.object(convert, "detect_gpu", return_value=None), patch.object(
+            convert, "run_limited", side_effect=encode
+        ), patch.object(convert.subprocess, "run", side_effect=verify):
+            result = convert.convert_ts_to_mp4(
+                str(self.source), cpu_quota=None, progress_callback=events.append
+            )
+
+        self.assertTrue(result)
+        self.assertTrue(self.source.exists())
+        self.assertFalse(self.output.exists())
+        self.assertEqual(events[-1].status, "skipped")
+
 
 if __name__ == "__main__":
     unittest.main()
