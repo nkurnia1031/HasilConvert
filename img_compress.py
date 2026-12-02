@@ -6,16 +6,50 @@ import stat
 import subprocess
 import tempfile
 import zipfile
-from typing import Optional
-
 import sys
+from typing import Callable, Optional
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import deps
-from media_progress import ProgressCallback, emit_progress
+try:
+    from media_progress import ProgressCallback, emit_progress
+except ModuleNotFoundError:
+    ProgressCallback = Callable[..., None]
+
+    def emit_progress(progress_callback, *args, **kwargs):
+        return None
+
+
+def _with_sudo(cmd):
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        sudo = shutil.which("sudo")
+        if sudo:
+            return [sudo] + cmd
+    return cmd
+
+
+def _ensure_dependencies():
+    if shutil.which("mogrify") or shutil.which("magick"):
+        return True
+    if shutil.which("apt-get"):
+        print("Dependensi belum terpasang (ImageMagick). Menjalankan instalasi (imagemagick)...")
+        subprocess.run(_with_sudo(["apt-get", "update"]))
+        return subprocess.run(_with_sudo(["apt-get", "install", "-y", "imagemagick"])).returncode == 0
+    for mgr, cmd in (
+        ("dnf", ["dnf", "install", "-y", "ImageMagick"]),
+        ("yum", ["yum", "install", "-y", "ImageMagick"]),
+        ("pacman", ["pacman", "-S", "--noconfirm", "imagemagick"]),
+        ("apk", ["apk", "add", "imagemagick"]),
+        ("brew", ["brew", "install", "imagemagick"]),
+        ("choco", ["choco", "install", "-y", "imagemagick"]),
+    ):
+        if shutil.which(mgr):
+            full_cmd = cmd if mgr in ("brew", "choco") else _with_sudo(cmd)
+            return subprocess.run(full_cmd).returncode == 0
+    print("Dependensi belum terpasang (ImageMagick), dan package manager tidak ditemukan.")
+    return False
 
 
 MAX_WIDTH = 1200
@@ -422,7 +456,7 @@ def main():
     )
     parser.add_argument("source_folder", help="folder containing images to process")
     args = parser.parse_args()
-    deps.ensure_dependencies(["imagemagick"])
+    _ensure_dependencies()
     return compress_images(args.source_folder)
 
 

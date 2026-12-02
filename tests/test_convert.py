@@ -227,9 +227,7 @@ class ConvertTests(unittest.TestCase):
         self.assertIsNone(recorded["kwargs"]["cpu_quota"])
         self.assertFalse(recorded["kwargs"]["low_priority"])
 
-    def test_gpu_utils_detects_nvenc_when_nvidia_smi_and_encoder_exist(self):
-        import gpu_utils
-
+    def test_convert_detects_nvenc_when_nvidia_smi_and_encoder_exist(self):
         def fake_which(name):
             if name in ("nvidia-smi", "ffmpeg"):
                 return f"/usr/bin/{name}"
@@ -247,10 +245,10 @@ class ConvertTests(unittest.TestCase):
                 stderr="",
             )
 
-        with patch.object(gpu_utils.shutil, "which", side_effect=fake_which), patch.object(
-            gpu_utils.subprocess, "run", side_effect=fake_run
+        with patch.object(convert.shutil, "which", side_effect=fake_which), patch.object(
+            convert.subprocess, "run", side_effect=fake_run
         ):
-            detected = gpu_utils.detect_gpu("hevc")
+            detected = convert.detect_gpu()
 
         self.assertEqual(detected, {"backend": "nvenc", "encoder": "hevc_nvenc"})
 

@@ -1,17 +1,11 @@
 import os
 import sys
+import glob
 import time
 import signal
 import shutil
 import argparse
 import subprocess
-
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
-
-import deps
-import gpu_utils
 
 VIDEO_EXT = (".mp4", ".avi", ".mov", ".wmv", ".mkv", ".ts", ".m4v")
 IS_WINDOWS = os.name == "nt"
@@ -21,8 +15,150 @@ DEFAULT_THREADS = 1
 DEFAULT_CPU_QUOTA = 80
 
 
+def _with_sudo(cmd):
+    if not IS_WINDOWS and hasattr(os, "geteuid") and os.geteuid() != 0:
+        sudo = shutil.which("sudo")
+        if sudo:
+            return [sudo] + cmd
+    return cmd
+
+
+def _ensure_dependencies():
+    required = ("ffmpeg", "ffprobe")
+    missing = [tool for tool in required if not shutil.which(tool)]
+    if not missing:
+        return True
+
+    if shutil.which("apt-get"):
+        print(f"Dependensi belum terpasang ({', '.join(missing)}). Menjalankan instalasi (ffmpeg)...")
+        subprocess.run(_with_sudo(["apt-get", "update"]))
+        return subprocess.run(_with_sudo(["apt-get", "install", "-y", "ffmpeg"])).returncode == 0
+    for mgr, cmd in (
+        ("dnf", ["dnf", "install", "-y", "ffmpeg"]),
+        ("yum", ["yum", "install", "-y", "ffmpeg"]),
+        ("pacman", ["pacman", "-S", "--noconfirm", "ffmpeg"]),
+        ("apk", ["apk", "add", "ffmpeg"]),
+        ("brew", ["brew", "install", "ffmpeg"]),
+        ("choco", ["choco", "install", "-y", "ffmpeg"]),
+    ):
+        if shutil.which(mgr):
+            full_cmd = cmd if mgr in ("brew", "choco") else _with_sudo(cmd)
+            return subprocess.run(full_cmd).returncode == 0
+    print(f"Dependensi belum terpasang ({', '.join(missing)}), dan package manager tidak ditemukan.")
+    return False
+
+
+def _has_nvidia_gpu():
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return False
+    try:
+        result = subprocess.run(
+            [nvidia_smi, "-L"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        return result.returncode == 0 and bool(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _find_vaapi_device():
+    if IS_WINDOWS:
+        return None
+    if os.path.exists("/dev/dri/renderD128"):
+        return "/dev/dri/renderD128"
+    devices = sorted(glob.glob("/dev/dri/renderD*"))
+    return devices[0] if devices else None
+
+
+def _get_ffmpeg_encoders():
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return set()
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if result.returncode != 0:
+        return set()
+    encoders = set()
+    for line in result.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0].startswith("V"):
+            encoders.add(parts[1])
+    return encoders
+
+
+def _can_encode_with_lavfi(encoder):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False
+    try:
+        result = subprocess.run(
+            [
+                ffmpeg, "-v", "error", "-f", "lavfi",
+                "-i", "color=c=black:s=256x256:d=0.1",
+                "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def detect_gpu():
-    return gpu_utils.detect_gpu("h264")
+    nvidia = _has_nvidia_gpu()
+    vaapi_device = _find_vaapi_device()
+    is_macos = sys.platform == "darwin"
+
+    if not nvidia and not vaapi_device and not is_macos and not IS_WINDOWS:
+        return None
+
+    encoders = _get_ffmpeg_encoders()
+    if not encoders:
+        return None
+
+    if nvidia and "h264_nvenc" in encoders:
+        return {"backend": "nvenc", "encoder": "h264_nvenc"}
+    if is_macos and "h264_videotoolbox" in encoders:
+        return {"backend": "videotoolbox", "encoder": "h264_videotoolbox"}
+    if vaapi_device and "h264_vaapi" in encoders:
+        return {"backend": "vaapi", "encoder": "h264_vaapi", "device": vaapi_device}
+    if (vaapi_device or IS_WINDOWS) and "h264_qsv" in encoders and _can_encode_with_lavfi("h264_qsv"):
+        return {"backend": "qsv", "encoder": "h264_qsv"}
+    if IS_WINDOWS and "h264_amf" in encoders and _can_encode_with_lavfi("h264_amf"):
+        return {"backend": "amf", "encoder": "h264_amf"}
+    return None
+
+
+def _build_gpu_video_args(gpu_info):
+    backend = gpu_info["backend"]
+    encoder = gpu_info["encoder"]
+    scale_filter = "scale=-2:'min(1080,ih)'"
+    if backend == "nvenc":
+        return [], ["-c:v", encoder, "-preset", "fast", "-cq", "18", "-vf", scale_filter, "-pix_fmt", "yuv420p"]
+    if backend == "vaapi":
+        device = gpu_info.get("device", "/dev/dri/renderD128")
+        return ["-vaapi_device", device], ["-vf", f"{scale_filter},format=nv12,hwupload", "-c:v", encoder, "-qp", "18"]
+    if backend == "qsv":
+        return [], ["-c:v", encoder, "-preset", "veryfast", "-global_quality", "18", "-vf", scale_filter, "-pix_fmt", "yuv420p"]
+    if backend == "amf":
+        return [], ["-c:v", encoder, "-quality", "speed", "-qp_i", "18", "-qp_p", "18", "-vf", scale_filter, "-pix_fmt", "yuv420p"]
+    if backend == "videotoolbox":
+        return [], ["-c:v", encoder, "-q:v", "65", "-vf", scale_filter, "-pix_fmt", "yuv420p"]
+    raise ValueError(f"Unsupported GPU backend: {backend}")
 
 
 def default_threads():
@@ -118,9 +254,7 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
         mp4_file = f"{base_name}_{suffix}.mp4"
 
         if use_gpu:
-            input_args, video_args = gpu_utils.build_gpu_video_args(
-                gpu_info, codec="h264"
-            )
+            input_args, video_args = _build_gpu_video_args(gpu_info)
             command = [
                 "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
                 *input_args,
@@ -229,7 +363,7 @@ if __name__ == "__main__":
     parser.add_argument("-s", "--suffix", default="recode")
     args = parser.parse_args()
 
-    deps.ensure_dependencies(["ffmpeg", "ffprobe"])
+    _ensure_dependencies()
 
     threads = args.threads if args.threads is not None else default_threads()
     cpu_quota = args.cpu_quota if args.cpu_quota is not None else default_cpu_quota()

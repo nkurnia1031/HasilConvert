@@ -1,39 +1,41 @@
 import os
 import re
-import sys
 import shutil
 import argparse
 import subprocess
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
-
-try:
-    import deps
-except ModuleNotFoundError:
-    deps = None
+IS_WINDOWS = os.name == "nt"
 
 
-def _ensure_extract_dependencies():
-    if deps is not None:
-        return deps.ensure_dependencies(["7z", "unar"])
-    missing = [
-        ("p7zip-full" if tool == "7z" else tool)
-        for tool in ("7z", "unar")
-        if not shutil.which(tool)
-    ]
+def _with_sudo(cmd):
+    if not IS_WINDOWS and hasattr(os, "geteuid") and os.geteuid() != 0:
+        sudo = shutil.which("sudo")
+        if sudo:
+            return [sudo] + cmd
+    return cmd
+
+
+def _ensure_dependencies():
+    required = ("7z", "unar")
+    missing = [tool for tool in required if not shutil.which(tool)]
     if not missing:
         return True
+
     if shutil.which("apt-get"):
-        prefix = (
-            [shutil.which("sudo")]
-            if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo")
-            else []
-        )
-        print(f"Dependensi belum terpasang ({', '.join(missing)}). Menjalankan instalasi...")
-        subprocess.run(prefix + ["apt-get", "update"])
-        return subprocess.run(prefix + ["apt-get", "install", "-y"] + missing).returncode == 0
+        packages = ["p7zip-full" if tool == "7z" else tool for tool in missing]
+        print(f"Dependensi belum terpasang ({', '.join(missing)}). Menjalankan instalasi ({', '.join(packages)})...")
+        subprocess.run(_with_sudo(["apt-get", "update"]))
+        return subprocess.run(_with_sudo(["apt-get", "install", "-y"] + packages)).returncode == 0
+    if shutil.which("dnf"):
+        packages = ["p7zip-plugins" if tool == "7z" else tool for tool in missing]
+        return subprocess.run(_with_sudo(["dnf", "install", "-y"] + packages)).returncode == 0
+    if shutil.which("pacman"):
+        packages = ["p7zip" if tool == "7z" else tool for tool in missing]
+        return subprocess.run(_with_sudo(["pacman", "-S", "--noconfirm"] + packages)).returncode == 0
+    if shutil.which("brew"):
+        packages = ["p7zip" if tool == "7z" else tool for tool in missing]
+        return subprocess.run(["brew", "install"] + packages).returncode == 0
+    print(f"Dependensi belum terpasang ({', '.join(missing)}), dan package manager tidak ditemukan.")
     return False
 
 
@@ -289,7 +291,7 @@ def main():
     parser.add_argument('-p', '--password')
 
     args = parser.parse_args()
-    _ensure_extract_dependencies()
+    _ensure_dependencies()
     scan_directory(args.dir, args.password)
 
 

@@ -1,4 +1,7 @@
+import importlib
 import os
+import shutil
+import subprocess
 import sys
 import threading
 from collections import deque
@@ -8,7 +11,66 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import deps
+
+def _with_sudo(cmd):
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        sudo = shutil.which("sudo")
+        if sudo:
+            return [sudo] + cmd
+    return cmd
+
+
+def _ensure_python_dependencies():
+    req_file = os.path.join(_SCRIPT_DIR, "requirements.txt")
+    if os.path.isfile(req_file):
+        base_cmd = [sys.executable, "-m", "pip", "install", "-r", req_file]
+    else:
+        base_cmd = [sys.executable, "-m", "pip", "install", "rich>=13.9,<16"]
+    print(f"Dependensi Python belum lengkap. Menjalankan: {' '.join(base_cmd)}")
+    result = subprocess.run(base_cmd, stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0 and result.stderr and "externally-managed-environment" in result.stderr:
+        result = subprocess.run(base_cmd + ["--break-system-packages"], stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        return False
+    importlib.invalidate_caches()
+    return True
+
+
+def _ensure_dependencies():
+    missing = []
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        missing.append(("ffmpeg", "ffmpeg"))
+    if not shutil.which("mogrify") and not shutil.which("magick"):
+        missing.append(("imagemagick", "imagemagick"))
+    if not missing:
+        return True
+
+    names = [name for name, _ in missing]
+    if shutil.which("apt-get"):
+        pkgs = [pkg for _, pkg in missing]
+        print(f"Dependensi belum terpasang ({', '.join(names)}). Menjalankan instalasi ({', '.join(pkgs)})...")
+        subprocess.run(_with_sudo(["apt-get", "update"]))
+        return subprocess.run(_with_sudo(["apt-get", "install", "-y"] + pkgs)).returncode == 0
+    for mgr, pkg_map in (
+        ("dnf", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick"}),
+        ("yum", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick"}),
+        ("pacman", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick"}),
+        ("apk", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick"}),
+        ("brew", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick"}),
+        ("choco", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick"}),
+    ):
+        if shutil.which(mgr):
+            pkgs = [pkg_map[k] for k, _ in missing]
+            cmd = [mgr, "install", "-y"] + pkgs if mgr != "pacman" else [mgr, "-S", "--noconfirm"] + pkgs
+            if mgr == "apk":
+                cmd = ["apk", "add"] + pkgs
+            elif mgr == "brew":
+                cmd = ["brew", "install"] + pkgs
+            full_cmd = cmd if mgr in ("brew", "choco") else _with_sudo(cmd)
+            return subprocess.run(full_cmd).returncode == 0
+    print(f"Dependensi belum terpasang ({', '.join(names)}), dan package manager tidak ditemukan.")
+    return False
+
 
 try:
     from rich.console import Console, Group
@@ -18,7 +80,7 @@ try:
     from rich.progress import BarColumn, Column, Progress, SpinnerColumn, TextColumn
     from rich.text import Text
 except ImportError:
-    deps.ensure_python_dependencies()
+    _ensure_python_dependencies()
     from rich.console import Console, Group
     from rich.live import Live
     from rich.markup import escape
@@ -575,7 +637,7 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
 
 
 def main():
-    deps.ensure_dependencies(["ffmpeg", "ffprobe", "imagemagick"])
+    _ensure_dependencies()
     console = Console()
     try:
         process_file("list.txt", console=console)
