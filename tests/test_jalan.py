@@ -358,6 +358,41 @@ class JalanTests(unittest.TestCase):
             self.assertIn(f"Skipped video: {video_file}", output)
             self.assertIn(f"Skipped image: {image_file}", output)
 
+    def test_colab_uses_plain_line_progress_output(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            media_folder = root / "album"
+            media_folder.mkdir()
+            video_file = media_folder / "clip.mp4"
+            video_file.write_bytes(b"video")
+            list_file = root / "list.txt"
+            list_file.write_text(f"{media_folder}\n", encoding="utf-8")
+
+            def convert_videos(path, progress_callback=None, **kwargs):
+                progress_callback(ProgressEvent(str(video_file), "video", "started", percent=0))
+                progress_callback(ProgressEvent(str(video_file), "video", "progress", percent=30))
+                progress_callback(ProgressEvent(str(video_file), "video", "progress", percent=55))
+                progress_callback(ProgressEvent(str(video_file), "video", "completed", percent=100))
+
+            def compress_images(path, progress_callback=None):
+                pass
+
+            captured = io.StringIO()
+            with patch.dict(os.environ, {"COLAB_GPU": "1"}), redirect_stdout(captured):
+                jalan.process_file(
+                    str(list_file),
+                    video_converter=convert_videos,
+                    image_compressor=compress_images,
+                )
+
+            output = captured.getvalue()
+            self.assertIn("[1/1]", output)
+            self.assertIn("[video] mulai: clip.mp4", output)
+            self.assertIn("[video] clip.mp4: 25%", output)
+            self.assertIn("[video] clip.mp4: 50%", output)
+            self.assertIn("[video] selesai: clip.mp4", output)
+            self.assertNotIn("╭", output)
+
 
 if __name__ == "__main__":
     unittest.main()

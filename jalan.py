@@ -544,6 +544,70 @@ class FolderProgress:
         return os.path.normcase(os.path.abspath(path))
 
 
+def is_colab():
+    return bool(
+        os.environ.get("COLAB_RELEASE_TAG")
+        or os.environ.get("COLAB_GPU")
+        or "google.colab" in sys.modules
+    )
+
+
+class PlainFolderProgress:
+    """Plain line-by-line progress logger for Google Colab and non-TTY outputs."""
+
+    _STATUS_LABELS = {
+        "completed": "selesai",
+        "skipped": "dilewati",
+        "failed": "gagal",
+    }
+
+    def __init__(self, source_folder, source_index, source_total, directory_files):
+        self.source_folder = os.path.abspath(source_folder)
+        self.source_index = source_index
+        self.source_total = source_total
+        self.directory_files = directory_files
+        self._lock = threading.Lock()
+        self._last_bucket = {}
+
+    def __enter__(self):
+        total_videos = sum(len(v["videos"]) for v in self.directory_files.values())
+        total_images = sum(len(v["images"]) for v in self.directory_files.values())
+        print(
+            f"[{self.source_index}/{self.source_total}] {self.source_folder} "
+            f"(video: {total_videos}, gambar: {total_images})",
+            flush=True,
+        )
+        return self
+
+    def __exit__(self, exception_type, exception, traceback):
+        return False
+
+    def log(self, message):
+        with self._lock:
+            print(message, flush=True)
+
+    def finish_unreported(self):
+        pass
+
+    def update(self, event):
+        name = os.path.basename(event.path)
+        label = event.stage
+        with self._lock:
+            if event.status == "started":
+                self._last_bucket[event.path] = 0
+                print(f"[{label}] mulai: {name}", flush=True)
+            elif event.status == "progress":
+                if event.percent is not None:
+                    bucket = int(event.percent // 25) * 25
+                    if bucket >= 25 and bucket > self._last_bucket.get(event.path, 0):
+                        self._last_bucket[event.path] = bucket
+                        print(f"[{label}] {name}: {bucket}%", flush=True)
+            elif event.status in TERMINAL_STATUSES:
+                self._last_bucket.pop(event.path, None)
+                status_text = self._STATUS_LABELS.get(event.status, event.status)
+                print(f"[{label}] {status_text}: {name}", flush=True)
+
+
 def discover_media(source_folder):
     source_folder = os.path.abspath(source_folder)
     video_files = [os.path.abspath(path) for path in convert.find_video_files(source_folder)]
@@ -597,8 +661,10 @@ def find_media_files(source_folder):
     return video_files + image_files
 
 
-def process_file(file_path, console=None, video_converter=None, image_compressor=None):
-    console = console or Console()
+def process_file(file_path, console=None, video_converter=None, image_compressor=None,
+                 plain=None):
+    if plain is None:
+        plain = is_colab() and console is None
     video_converter = video_converter or convert.convert_all_ts_files
     image_compressor = image_compressor or img_compress.compress_images
 
@@ -607,16 +673,13 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
 
     for source_index, path in enumerate(paths, start=1):
         _, _, directory_files = discover_media(path)
-        with FolderProgress(
-            console,
-            path,
-            source_index,
-            len(paths),
-            directory_files,
-        ) as progress:
-            with redirect_stdout(progress.log_stream), redirect_stderr(
-                progress.log_stream
-            ):
+        if plain:
+            with PlainFolderProgress(
+                path,
+                source_index,
+                len(paths),
+                directory_files,
+            ) as progress:
                 try:
                     video_converter(
                         path,
@@ -634,13 +697,50 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
 
                 progress.finish_unreported()
                 progress.log(f"Processed: {path}")
+        else:
+            console = console or Console()
+            with FolderProgress(
+                console,
+                path,
+                source_index,
+                len(paths),
+                directory_files,
+            ) as progress:
+                with redirect_stdout(progress.log_stream), redirect_stderr(
+                    progress.log_stream
+                ):
+                    try:
+                        video_converter(
+                            path,
+                            threads=convert.default_threads(),
+                            cpu_quota=convert.default_cpu_quota(),
+                            progress_callback=progress.update,
+                        )
+                    except Exception as error:
+                        progress.log(f"Error saat memproses video di {path}: {error}")
+
+                    try:
+                        image_compressor(path, progress_callback=progress.update)
+                    except Exception as error:
+                        progress.log(f"Error saat memproses gambar di {path}: {error}")
+
+                    progress.finish_unreported()
+                    progress.log(f"Processed: {path}")
 
 
 def main():
     _ensure_dependencies()
+    plain = is_colab() or "--plain" in sys.argv
+    if plain:
+        try:
+            process_file("list.txt", plain=True)
+        except Exception as error:
+            print(f"Error: {error}")
+        return
+
     console = Console()
     try:
-        process_file("list.txt", console=console)
+        process_file("list.txt", console=console, plain=False)
     except Exception as error:
         console.print(
             Panel(
