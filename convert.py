@@ -257,6 +257,9 @@ def run_limited(
     Return: returncode.
     """
     kwargs = low_priority_kwargs() if low_priority else {}
+    if progress_callback is None and getattr(sys.stderr, "name", None) == os.devnull:
+        kwargs["stdout"] = subprocess.DEVNULL
+        kwargs["stderr"] = subprocess.DEVNULL
 
     if progress_callback is not None:
         if cpu_quota and is_root() and shutil.which("systemd-run"):
@@ -540,7 +543,9 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 input_args, video_args = _build_gpu_video_args(
                     gpu_info, cuda_mode=cuda_mode
                 )
-                cmd = ["ffmpeg", "-y", "-nostdin", "-fflags", "+genpts", *input_args]
+                cmd = ["ffmpeg", "-hide_banner", "-y", "-nostdin", "-fflags", "+genpts", *input_args]
+                if not with_progress:
+                    cmd.extend(["-v", "error", "-nostats"])
                 if sample_start is not None:
                     cmd.extend(["-ss", f"{sample_start:.2f}"])
                 cmd.extend(["-i", ts_file])
@@ -549,7 +554,9 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 cmd.extend([*video_args, "-c:a", "aac"])
             else:
                 # Konversi (dibatasi thread + prioritas rendah + quota CPU opsional)
-                cmd = ["ffmpeg", "-y", "-nostdin", "-fflags", "+genpts", "-threads", str(threads)]
+                cmd = ["ffmpeg", "-hide_banner", "-y", "-nostdin", "-fflags", "+genpts", "-threads", str(threads)]
+                if not with_progress:
+                    cmd.extend(["-v", "error", "-nostats"])
                 if sample_start is not None:
                     cmd.extend(["-ss", f"{sample_start:.2f}"])
                 cmd.extend(["-i", ts_file])
