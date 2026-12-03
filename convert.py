@@ -181,7 +181,7 @@ def _build_gpu_video_args(gpu_info, cuda_mode="full"):
     encoder = gpu_info["encoder"]
     if backend == "nvenc":
         nvenc_opts = [
-            "-c:v", encoder, "-preset", "fast",
+            "-c:v", encoder, "-preset", "p6", "-tune", "hq",
             "-rc", "vbr", "-cq", "28", "-b:v", "0",
             "-rc-lookahead", "32",
             "-spatial-aq", "1", "-temporal-aq", "1",
