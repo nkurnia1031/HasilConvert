@@ -644,9 +644,9 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 if sample_rc == 0 and os.path.isfile(sample_path):
                     sample_size = os.path.getsize(sample_path)
                     predicted_size = sample_size * (duration / sample_seconds)
-                    if predicted_size > source_size * 0.60:
+                    if predicted_size > source_size * 0.70:
                         print(
-                            f"Dilewati: prediksi hasil tidak lebih kecil 40% dari asalnya "
+                            f"Dilewati: prediksi hasil tidak lebih kecil 30% dari asalnya "
                             f"(~{int(predicted_size)} vs {source_size} bytes)."
                         )
                         emit_progress(progress_callback, ts_file, "video", "skipped", percent=100)
@@ -683,10 +683,10 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
         if valid:
             source_size = os.path.getsize(ts_file)
             recode_size = os.path.getsize(mp4_file)
-            if source_size > 1024 and recode_size > source_size * 0.60:
+            if source_size > 1024 and recode_size > source_size * 0.70:
                 os.remove(mp4_file)
                 print(
-                    f"Dilewati: hasil recode tidak lebih kecil 40% dari asalnya "
+                    f"Dilewati: hasil recode tidak lebih kecil 30% dari asalnya "
                     f"({recode_size} vs {source_size} bytes)."
                 )
                 emit_progress(progress_callback, ts_file, "video", "skipped", percent=100)

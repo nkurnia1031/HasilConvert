@@ -311,11 +311,11 @@ class ConvertTests(unittest.TestCase):
         self.assertTrue(any("scale_cuda=-2:720" in cmd for cmd in commands))
         self.assertTrue(any("scale=-2:720" in cmd for cmd in commands))
 
-    def test_skips_and_removes_recode_when_not_40_percent_smaller(self):
+    def test_skips_and_removes_recode_when_not_30_percent_smaller(self):
         self.source.write_bytes(b"a" * 10000)
 
         def encode(command, **kwargs):
-            Path(command[-1]).write_bytes(b"b" * 7000)
+            Path(command[-1]).write_bytes(b"b" * 8000)
             return 0
 
         def verify(command, **kwargs):
@@ -338,13 +338,13 @@ class ConvertTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual(events[-1].status, "skipped")
 
-    def test_skips_before_full_encode_when_sample_predicts_less_than_40_percent_savings(self):
+    def test_skips_before_full_encode_when_sample_predicts_less_than_30_percent_savings(self):
         self.source.write_bytes(b"a" * 1_000_000)
         encode_calls = []
 
         def encode(command, **kwargs):
             encode_calls.append(command)
-            Path(command[-1]).write_bytes(b"b" * 35_000)
+            Path(command[-1]).write_bytes(b"b" * 40_000)
             return 0
 
         events = []
