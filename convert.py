@@ -706,6 +706,15 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
         return False
 
 
+def _format_size(num_bytes):
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.2f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{int(num_bytes)} B"
+
+
 def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                          pause=0, cpu_quota=None,
                          progress_callback: Optional[ProgressCallback] = None,
@@ -741,6 +750,12 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                 continue
             pending.append(video_path)
 
+        before_sizes = {
+            video_path: os.path.getsize(video_path)
+            for video_path in pending
+            if os.path.isfile(video_path)
+        }
+
         if workers > 1 and len(pending) > 1:
             def _run_one(video_path):
                 print(os.path.basename(video_path))
@@ -769,6 +784,24 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                 # Jeda antar file supaya CPU sempat turun
                 if pause > 0:
                     time.sleep(pause)
+
+        total_before = sum(before_sizes.values())
+        if total_before > 0:
+            total_after = 0
+            for video_path, orig_size in before_sizes.items():
+                base_name, _ = os.path.splitext(video_path)
+                mp4_file = f"{base_name}_{suffix}.mp4"
+                if not os.path.isfile(video_path) and os.path.isfile(mp4_file):
+                    total_after += os.path.getsize(mp4_file)
+                elif os.path.isfile(video_path):
+                    total_after += os.path.getsize(video_path)
+                else:
+                    total_after += orig_size
+            saved_pct = (total_before - total_after) / total_before * 100
+            print(
+                f"Total penghematan: {_format_size(total_before)} -> "
+                f"{_format_size(total_after)} (hemat {saved_pct:.1f}%)"
+            )
     except Exception as e:
         print(f"Error: {e}")
 

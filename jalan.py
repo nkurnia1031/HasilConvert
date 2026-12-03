@@ -666,6 +666,29 @@ def find_media_files(source_folder):
     return video_files + image_files
 
 
+def _format_size(num_bytes):
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.2f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{int(num_bytes)} B"
+
+
+def _folder_total_bytes(folder_path):
+    if not os.path.isdir(folder_path):
+        return 0
+    total = 0
+    for root, _, files in os.walk(folder_path):
+        for filename in files:
+            filepath = os.path.join(root, filename)
+            try:
+                total += os.path.getsize(filepath)
+            except OSError:
+                pass
+    return total
+
+
 def process_file(file_path, console=None, video_converter=None, image_compressor=None,
                  plain=None):
     if plain is None:
@@ -676,7 +699,11 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
     with open(file_path, "r", encoding="utf-8") as file:
         paths = [path.strip() for path in file if path.strip()]
 
+    grand_before = 0
+    grand_after = 0
+
     for source_index, path in enumerate(paths, start=1):
+        grand_before += _folder_total_bytes(path)
         _, _, directory_files = discover_media(path)
         if plain:
             with PlainFolderProgress(
@@ -733,6 +760,18 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
 
                     progress.finish_unreported()
                     progress.log(f"Processed: {path}")
+        grand_after += _folder_total_bytes(path)
+
+    if grand_before > 0:
+        saved_pct = (grand_before - grand_after) / grand_before * 100
+        summary = (
+            f"Total penghematan: {_format_size(grand_before)} -> "
+            f"{_format_size(grand_after)} (hemat {saved_pct:.1f}%)"
+        )
+        if plain:
+            print(summary, flush=True)
+        elif console is not None:
+            console.print(summary)
 
 
 def main():

@@ -365,12 +365,13 @@ class JalanTests(unittest.TestCase):
             media_folder.mkdir()
             video_one = media_folder / "clip1.mp4"
             video_two = media_folder / "clip2.mp4"
-            video_one.write_bytes(b"video1")
-            video_two.write_bytes(b"video2")
+            video_one.write_bytes(b"a" * 2048)
+            video_two.write_bytes(b"b" * 2048)
             list_file = root / "list.txt"
             list_file.write_text(f"{media_folder}\n", encoding="utf-8")
 
             def convert_videos(path, progress_callback=None, **kwargs):
+                video_one.write_bytes(b"a" * 1024)
                 progress_callback(ProgressEvent(str(video_one), "video", "started", percent=0))
                 progress_callback(ProgressEvent(str(video_one), "video", "completed", percent=100))
                 progress_callback(ProgressEvent(str(video_two), "video", "skipped", percent=100))
@@ -391,6 +392,7 @@ class JalanTests(unittest.TestCase):
             self.assertIn("proses 1/2 skipped:0 done:1", output)
             self.assertIn("proses 2/2 skipped:1 done:1", output)
             self.assertIn("Selesai [1/1]", output)
+            self.assertIn("Total penghematan: 4.00 KB -> 3.00 KB (hemat 25.0%)", output)
             self.assertNotIn("clip1.mp4", output)
             self.assertNotIn("╭", output)
 
