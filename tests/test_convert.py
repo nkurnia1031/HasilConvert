@@ -364,6 +364,40 @@ class ConvertTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual(events[-1].status, "skipped")
 
+    def test_colab_cpu_mode_removes_all_cpu_and_thread_limits(self):
+        recorded = {}
+
+        def encode(command, **kwargs):
+            recorded["command"] = command
+            recorded["kwargs"] = kwargs
+            Path(command[-1]).write_bytes(b"colab cpu video")
+            return 0
+
+        def verify(command, **kwargs):
+            if any("ffprobe" in part for part in command):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        with patch.dict(os.environ, {"COLAB_RELEASE_TAG": "release-2026"}), patch.object(
+            convert, "detect_gpu", return_value=None
+        ), patch.object(convert, "run_limited", side_effect=encode), patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ):
+            self.assertEqual(convert.default_threads(), 0)
+            self.assertIsNone(convert.default_cpu_quota())
+            convert.convert_all_ts_files(
+                str(self.folder), threads=1, pause=10, cpu_quota=80
+            )
+
+        self.assertFalse(self.source.exists())
+        self.assertIn("libx265", recorded["command"])
+        self.assertNotIn("-threads", recorded["command"])
+        self.assertIn("log-level=error", recorded["command"])
+        self.assertIsNone(recorded["kwargs"]["cpu_quota"])
+        self.assertFalse(recorded["kwargs"]["low_priority"])
+
 
 if __name__ == "__main__":
     unittest.main()

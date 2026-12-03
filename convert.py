@@ -207,14 +207,22 @@ def _build_gpu_video_args(gpu_info, cuda_mode="full"):
     raise ValueError(f"Unsupported GPU backend: {backend}")
 
 
+def _is_colab():
+    return bool(
+        os.environ.get("COLAB_RELEASE_TAG")
+        or os.environ.get("COLAB_GPU")
+        or "google.colab" in sys.modules
+    )
+
+
 def default_threads():
-    if detect_gpu():
+    if detect_gpu() or _is_colab():
         return 0
     return DEFAULT_THREADS
 
 
 def default_cpu_quota():
-    if detect_gpu():
+    if detect_gpu() or _is_colab():
         return None
     return DEFAULT_CPU_QUOTA
 
@@ -506,7 +514,7 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                       gpu=None):
     gpu_info = detect_gpu() if gpu is None else (gpu or None)
     use_gpu = bool(gpu_info)
-    if use_gpu:
+    if use_gpu or _is_colab():
         threads = 0
         cpu_quota = None
         low_priority = False
@@ -553,8 +561,13 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                     cmd.extend(["-t", f"{sample_seconds:.2f}"])
                 cmd.extend([*video_args, "-c:a", "aac"])
             else:
-                # Konversi (dibatasi thread + prioritas rendah + quota CPU opsional)
-                cmd = ["ffmpeg", "-hide_banner", "-y", "-nostdin", "-fflags", "+genpts", "-threads", str(threads)]
+                # Konversi CPU (dibatasi pada VPS biasa, tanpa batas di Colab)
+                cmd = ["ffmpeg", "-hide_banner", "-y", "-nostdin", "-fflags", "+genpts"]
+                if threads and threads > 0:
+                    cmd.extend(["-threads", str(threads)])
+                    x265_params = f"pools={threads}:frame-threads=1:log-level=error"
+                else:
+                    x265_params = "log-level=error"
                 if not with_progress:
                     cmd.extend(["-v", "error", "-nostats"])
                 if sample_start is not None:
@@ -564,7 +577,7 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                     cmd.extend(["-t", f"{sample_seconds:.2f}"])
                 cmd.extend([
                     "-c:v", "libx265", "-preset", "veryfast",
-                    "-x265-params", f"pools={threads}:frame-threads=1:log-level=error",
+                    "-x265-params", x265_params,
                     "-vf", "scale=-2:720", "-crf", "23",
                     "-c:a", "aac",
                 ])
@@ -702,8 +715,13 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
             pause = 0
             if workers is None:
                 workers = 8 if gpu_info["backend"] == "nvenc" else 1
-        elif workers is None:
-            workers = 1
+        else:
+            if _is_colab():
+                threads = 0
+                cpu_quota = None
+                pause = 0
+            if workers is None:
+                workers = 1
 
         pending = []
         for video_path in find_video_files(source_folder):

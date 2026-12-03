@@ -193,14 +193,22 @@ def _build_gpu_video_args(gpu_info, cuda_mode="full"):
     raise ValueError(f"Unsupported GPU backend: {backend}")
 
 
+def _is_colab():
+    return bool(
+        os.environ.get("COLAB_RELEASE_TAG")
+        or os.environ.get("COLAB_GPU")
+        or "google.colab" in sys.modules
+    )
+
+
 def default_threads():
-    if detect_gpu():
+    if detect_gpu() or _is_colab():
         return 0
     return DEFAULT_THREADS
 
 
 def default_cpu_quota():
-    if detect_gpu():
+    if detect_gpu() or _is_colab():
         return None
     return DEFAULT_CPU_QUOTA
 
@@ -273,7 +281,7 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                       gpu=None):
     gpu_info = detect_gpu() if gpu is None else (gpu or None)
     use_gpu = bool(gpu_info)
-    if use_gpu:
+    if use_gpu or _is_colab():
         threads = 0
         cpu_quota = None
         low_priority = False
@@ -301,10 +309,11 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                     "-movflags", "+faststart",
                     mp4_file,
                 ]
-            # Konversi (dibatasi thread + prioritas rendah + quota CPU opsional)
-            return [
-                "ffmpeg", "-y", "-nostdin", "-fflags", "+genpts",
-                "-threads", str(threads),
+            # Konversi CPU (dibatasi pada VPS biasa, tanpa batas di Colab)
+            cmd = ["ffmpeg", "-y", "-nostdin", "-fflags", "+genpts"]
+            if threads and threads > 0:
+                cmd.extend(["-threads", str(threads)])
+            cmd.extend([
                 "-i", ts_file,
                 "-c:v", "libx264", "-preset", "veryfast",
                 "-vf", "scale=-2:'min(1080,ih)'",
@@ -313,7 +322,8 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 "-c:a", "copy",
                 "-movflags", "+faststart",
                 mp4_file,
-            ]
+            ])
+            return cmd
 
         if use_nvenc:
             modes = ["full", "nvdec", "cpu_decode"] if _has_scale_cuda() else ["nvdec", "cpu_decode"]
@@ -380,8 +390,13 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
             pause = 0
             if workers is None:
                 workers = 8 if gpu_info["backend"] == "nvenc" else 1
-        elif workers is None:
-            workers = 1
+        else:
+            if _is_colab():
+                threads = 0
+                cpu_quota = None
+                pause = 0
+            if workers is None:
+                workers = 1
 
         pending = []
         for root, dirs, files in os.walk(source_folder):
