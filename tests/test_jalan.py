@@ -471,6 +471,23 @@ class JalanTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertIn("-pMyFolderName", calls[0])
 
+    def test_shutdown_colab_runtime_calls_unassign(self):
+        import sys
+        import types
+
+        unassign_called = []
+        runtime_mod = types.SimpleNamespace(unassign=lambda: unassign_called.append(True))
+        colab_mod = types.SimpleNamespace(runtime=runtime_mod)
+        google_mod = types.SimpleNamespace(colab=colab_mod)
+
+        with patch.dict(
+            sys.modules,
+            {"google": google_mod, "google.colab": colab_mod, "google.colab.runtime": runtime_mod},
+        ), redirect_stdout(io.StringIO()):
+            jalan.shutdown_colab_runtime()
+
+        self.assertEqual(unassign_called, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

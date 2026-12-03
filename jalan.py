@@ -938,6 +938,15 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
             console.print(summary)
 
 
+def shutdown_colab_runtime():
+    try:
+        from google.colab import runtime
+        print("Mematikan runtime Google Colab...", flush=True)
+        runtime.unassign()
+    except Exception as error:
+        print(f"Tidak bisa mematikan runtime otomatis: {error}", flush=True)
+
+
 def main():
     if "--background" in sys.argv or "-b" in sys.argv:
         child_args = [arg for arg in sys.argv[1:] if arg not in ("--background", "-b")]
@@ -960,12 +969,15 @@ def main():
 
     _ensure_dependencies()
     backup = "--no-backup" not in sys.argv
+    shutdown = "--shutdown" in sys.argv
     plain = is_colab() or "--plain" in sys.argv
     if plain:
         try:
             process_file("list.txt", plain=True, backup=backup)
         except Exception as error:
             print(f"Error: {error}")
+        if shutdown:
+            shutdown_colab_runtime()
         return
 
     console = Console()
@@ -979,6 +991,8 @@ def main():
                 border_style="red",
             )
         )
+    if shutdown:
+        shutdown_colab_runtime()
 
 
 if __name__ == "__main__":
