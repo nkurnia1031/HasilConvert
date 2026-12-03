@@ -42,6 +42,8 @@ def _ensure_dependencies():
         missing.append(("ffmpeg", "ffmpeg"))
     if not shutil.which("mogrify") and not shutil.which("magick"):
         missing.append(("imagemagick", "imagemagick"))
+    if not shutil.which("7z"):
+        missing.append(("7z", "p7zip-full"))
     if not missing:
         return True
 
@@ -52,12 +54,12 @@ def _ensure_dependencies():
         subprocess.run(_with_sudo(["apt-get", "update"]))
         return subprocess.run(_with_sudo(["apt-get", "install", "-y"] + pkgs)).returncode == 0
     for mgr, pkg_map in (
-        ("dnf", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick"}),
-        ("yum", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick"}),
-        ("pacman", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick"}),
-        ("apk", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick"}),
-        ("brew", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick"}),
-        ("choco", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick"}),
+        ("dnf", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick", "7z": "p7zip-plugins"}),
+        ("yum", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick", "7z": "p7zip-plugins"}),
+        ("pacman", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip"}),
+        ("apk", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip"}),
+        ("brew", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip"}),
+        ("choco", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "7zip"}),
     ):
         if shutil.which(mgr):
             pkgs = [pkg_map[k] for k, _ in missing]
@@ -689,8 +691,166 @@ def _folder_total_bytes(folder_path):
     return total
 
 
+MAX_GROUP_BYTES = 2000 * 1024 * 1024  # 2000 MiB (~1.95 GiB)
+DRIVE_BACKUP_DIR = "/content/drive/MyDrive/backup/colab/hasil"
+
+
+def _entry_size_bytes(entry_path):
+    if os.path.isfile(entry_path):
+        try:
+            return os.path.getsize(entry_path)
+        except OSError:
+            return 0
+    return _folder_total_bytes(entry_path)
+
+
+def _read_path_password(root_path):
+    abs_root = os.path.abspath(root_path)
+    pass_file = os.path.join(abs_root, ".pass")
+    if os.path.isfile(pass_file):
+        try:
+            with open(pass_file, "r", encoding="utf-8") as file:
+                for line in file:
+                    password = line.strip()
+                    if password:
+                        return password
+        except OSError:
+            pass
+    return os.path.basename(abs_root)
+
+
+def _is_archive_or_meta(filename):
+    lower = filename.lower()
+    if lower == ".pass":
+        return True
+    return lower.endswith(".7z") or ".7z." in lower
+
+
+def group_items_by_size(root_path, max_bytes=MAX_GROUP_BYTES):
+    abs_root = os.path.abspath(root_path)
+    if not os.path.isdir(abs_root):
+        return []
+
+    items = []
+    for name in sorted(os.listdir(abs_root)):
+        if name.startswith(".") or name.lower().startswith("group "):
+            continue
+        item_path = os.path.join(abs_root, name)
+        if os.path.isfile(item_path) and _is_archive_or_meta(name):
+            continue
+        if os.path.isdir(item_path) or os.path.isfile(item_path):
+            items.append((name, item_path, _entry_size_bytes(item_path)))
+
+    if not items:
+        return []
+
+    # First-fit decreasing bin packing with max_bytes per group
+    items.sort(key=lambda item: (-item[2], item[0].casefold()))
+    groups = []
+    for name, item_path, size in items:
+        placed = False
+        for group in groups:
+            if group["size"] + size <= max_bytes:
+                group["items"].append((name, item_path))
+                group["size"] += size
+                placed = True
+                break
+        if not placed:
+            groups.append({"size": size, "items": [(name, item_path)]})
+
+    group_names = []
+    for index, group in enumerate(groups, start=1):
+        group_name = f"group {index}"
+        group_dir = os.path.join(abs_root, group_name)
+        os.makedirs(group_dir, exist_ok=True)
+        for name, item_path in group["items"]:
+            shutil.move(item_path, os.path.join(group_dir, name))
+        group_names.append(group_name)
+    return group_names
+
+
+def compress_groups_with_7z(root_path, group_names=None, quiet=False):
+    abs_root = os.path.abspath(root_path)
+    if group_names is None:
+        group_names = [
+            name
+            for name in sorted(os.listdir(abs_root))
+            if os.path.isdir(os.path.join(abs_root, name)) and not name.startswith(".")
+        ]
+    if not group_names:
+        return True
+
+    password = _read_path_password(abs_root)
+    all_ok = True
+    for group_name in group_names:
+        output_file = f"{group_name}.7z"
+        cmd = [
+            "7z", "a",
+            output_file,
+            group_name,
+            "-v2000m",
+            "-mx=0",
+            "-mhe=on",
+            f"-p{password}",
+            "-sdel",
+        ]
+        kwargs = {}
+        if quiet:
+            kwargs["stdout"] = subprocess.DEVNULL
+            kwargs["stderr"] = subprocess.DEVNULL
+        result = subprocess.run(cmd, cwd=abs_root, **kwargs)
+        if result.returncode != 0:
+            print(f"Gagal kompress 7z: {group_name} (exit {result.returncode})", flush=True)
+            all_ok = False
+        else:
+            group_dir = os.path.join(abs_root, group_name)
+            if os.path.isdir(group_dir):
+                try:
+                    os.rmdir(group_dir)
+                except OSError:
+                    pass
+    return all_ok
+
+
+def move_to_drive_backup(root_path, backup_root=DRIVE_BACKUP_DIR):
+    abs_root = os.path.abspath(root_path)
+    if not os.path.isdir(abs_root):
+        return False
+
+    if backup_root.startswith("/content/drive/MyDrive") and not os.path.isdir("/content/drive/MyDrive"):
+        print("Google Drive belum ter-mount (/content/drive/MyDrive tidak ditemukan); pemindahan dilewati.", flush=True)
+        return False
+
+    os.makedirs(backup_root, exist_ok=True)
+    dest_dir = os.path.join(backup_root, os.path.basename(abs_root))
+    if not os.path.exists(dest_dir):
+        shutil.move(abs_root, dest_dir)
+        return True
+
+    for name in os.listdir(abs_root):
+        src_item = os.path.join(abs_root, name)
+        dst_item = os.path.join(dest_dir, name)
+        if os.path.isdir(dst_item):
+            shutil.rmtree(dst_item)
+        elif os.path.exists(dst_item):
+            os.remove(dst_item)
+        shutil.move(src_item, dst_item)
+    shutil.rmtree(abs_root, ignore_errors=True)
+    return True
+
+
+def archive_and_backup_path(root_path, backup_root=DRIVE_BACKUP_DIR,
+                            max_bytes=MAX_GROUP_BYTES, quiet=False):
+    group_names = group_items_by_size(root_path, max_bytes=max_bytes)
+    if group_names:
+        ok = compress_groups_with_7z(root_path, group_names=group_names, quiet=quiet)
+        if not ok:
+            return False
+    return move_to_drive_backup(root_path, backup_root=backup_root)
+
+
 def process_file(file_path, console=None, video_converter=None, image_compressor=None,
-                 plain=None):
+                 plain=None, backup=False, backup_root=DRIVE_BACKUP_DIR):
     if plain is None:
         plain = is_colab() and console is None
     video_converter = video_converter or convert.convert_all_ts_files
@@ -760,7 +920,11 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
 
                     progress.finish_unreported()
                     progress.log(f"Processed: {path}")
+
         grand_after += _folder_total_bytes(path)
+
+        if backup:
+            archive_and_backup_path(path, backup_root=backup_root, quiet=plain)
 
     if grand_before > 0:
         saved_pct = (grand_before - grand_after) / grand_before * 100
@@ -795,17 +959,18 @@ def main():
         return
 
     _ensure_dependencies()
+    backup = "--no-backup" not in sys.argv
     plain = is_colab() or "--plain" in sys.argv
     if plain:
         try:
-            process_file("list.txt", plain=True)
+            process_file("list.txt", plain=True, backup=backup)
         except Exception as error:
             print(f"Error: {error}")
         return
 
     console = Console()
     try:
-        process_file("list.txt", console=console, plain=False)
+        process_file("list.txt", console=console, plain=False, backup=backup)
     except Exception as error:
         console.print(
             Panel(

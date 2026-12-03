@@ -396,6 +396,81 @@ class JalanTests(unittest.TestCase):
             self.assertNotIn("clip1.mp4", output)
             self.assertNotIn("╭", output)
 
+    def test_groups_subfolders_and_loose_files_compresses_7z_and_overwrites_backup(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "AlbumA"
+            source_dir.mkdir()
+            (source_dir / ".pass").write_text("rahasia123\n", encoding="utf-8")
+
+            sub1 = source_dir / "part1"
+            sub2 = source_dir / "part2"
+            sub1.mkdir()
+            sub2.mkdir()
+            (sub1 / "a.mp4").write_bytes(b"x" * 600)
+            (sub2 / "b.mp4").write_bytes(b"y" * 600)
+            (source_dir / "loose.zip").write_bytes(b"z" * 300)
+
+            backup_root = root / "drive_hasil"
+            existing_dest = backup_root / "AlbumA"
+            existing_dest.mkdir(parents=True)
+            (existing_dest / "group 1.7z.001").write_bytes(b"old archive")
+
+            sevenz_calls = []
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                sevenz_calls.append((cmd, cwd))
+                out_name = f"{cmd[2]}.001"
+                Path(cwd, out_name).write_bytes(b"new archive")
+                import shutil
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(jalan.subprocess, "run", side_effect=fake_7z):
+                ok = jalan.archive_and_backup_path(
+                    str(source_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=1000,
+                    quiet=True,
+                )
+
+            self.assertTrue(ok)
+            self.assertFalse(source_dir.exists())
+            self.assertEqual(len(sevenz_calls), 2)
+            self.assertEqual(
+                sevenz_calls[0][0],
+                [
+                    "7z", "a", "group 1.7z", "group 1",
+                    "-v2000m", "-mx=0", "-mhe=on", "-prahasia123", "-sdel",
+                ],
+            )
+            self.assertEqual((existing_dest / "group 1.7z.001").read_bytes(), b"new archive")
+            self.assertTrue((existing_dest / "group 2.7z.001").is_file())
+
+    def test_compress_groups_falls_back_to_folder_name_when_pass_missing(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "MyFolderName"
+            group_dir = source_dir / "group 1"
+            group_dir.mkdir(parents=True)
+            (group_dir / "file.mp4").write_bytes(b"data")
+
+            calls = []
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(jalan.subprocess, "run", side_effect=fake_7z):
+                ok = jalan.compress_groups_with_7z(str(source_dir), ["group 1"])
+
+            self.assertTrue(ok)
+            self.assertIn("-pMyFolderName", calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()
