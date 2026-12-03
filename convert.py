@@ -181,10 +181,10 @@ def _build_gpu_video_args(gpu_info, cuda_mode="full"):
     encoder = gpu_info["encoder"]
     if backend == "nvenc":
         nvenc_opts = [
-            "-c:v", encoder, "-preset", "p6", "-tune", "hq",
-            "-rc", "vbr", "-cq", "28", "-b:v", "0",
-            "-rc-lookahead", "32",
-            "-spatial-aq", "1", "-temporal-aq", "1",
+            "-c:v", encoder, "-preset", "p7", "-tune", "hq",
+            "-rc", "vbr", "-cq", "29", "-b:v", "0",
+            "-multipass", "fullres", "-rc-lookahead", "32",
+            "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
             "-bf", "3", "-b_ref_mode", "middle",
             "-tag:v", "hvc1", "-movflags", "+faststart",
         ]
@@ -718,7 +718,7 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
             cpu_quota = None
             pause = 0
             if workers is None:
-                workers = 8 if gpu_info["backend"] == "nvenc" else 1
+                workers = 4 if gpu_info["backend"] == "nvenc" else 1
         else:
             if _is_colab():
                 threads = 0
@@ -783,7 +783,7 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--pause", type=float, default=0,
                         help="jeda antar file dalam detik (default: 0)")
     parser.add_argument("-w", "--workers", type=int, default=None,
-                        help="jumlah proses paralel (default NVENC: 8; lainnya: 1)")
+                        help="jumlah proses paralel (default NVENC: 4; lainnya: 1)")
     parser.add_argument("-b", "--background", action="store_true",
                         help="jalankan di background dan tulis log ke convert.log")
     parser.add_argument("-s", "--suffix", default="recode")
