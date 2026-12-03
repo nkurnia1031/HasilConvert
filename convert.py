@@ -182,7 +182,11 @@ def _build_gpu_video_args(gpu_info, cuda_mode="full"):
     if backend == "nvenc":
         nvenc_opts = [
             "-c:v", encoder, "-preset", "fast",
-            "-rc", "vbr", "-cq", "30", "-b:v", "0",
+            "-rc", "vbr", "-cq", "28", "-b:v", "0",
+            "-rc-lookahead", "32",
+            "-spatial-aq", "1", "-temporal-aq", "1",
+            "-bf", "3", "-b_ref_mode", "middle",
+            "-tag:v", "hvc1", "-movflags", "+faststart",
         ]
         if cuda_mode == "full":
             return (
@@ -559,7 +563,7 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 cmd.extend(["-i", ts_file])
                 if sample_seconds is not None:
                     cmd.extend(["-t", f"{sample_seconds:.2f}"])
-                cmd.extend([*video_args, "-c:a", "aac"])
+                cmd.extend([*video_args, "-c:a", "aac", "-b:a", "96k"])
             else:
                 # Konversi CPU (dibatasi pada VPS biasa, tanpa batas di Colab)
                 cmd = ["ffmpeg", "-hide_banner", "-y", "-nostdin", "-fflags", "+genpts"]
@@ -579,7 +583,7 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                     "-c:v", "libx265", "-preset", "veryfast",
                     "-x265-params", x265_params,
                     "-vf", "scale=-2:720", "-crf", "23",
-                    "-c:a", "aac",
+                    "-c:a", "aac", "-b:a", "96k",
                 ])
             if with_progress and progress_callback is not None:
                 cmd.extend(["-progress", "pipe:1", "-stats_period", "0.25", "-nostats"])
