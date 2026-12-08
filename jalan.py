@@ -1,5 +1,7 @@
 import importlib
 import os
+import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -44,6 +46,8 @@ def _ensure_dependencies():
         missing.append(("imagemagick", "imagemagick"))
     if not shutil.which("7z"):
         missing.append(("7z", "p7zip-full"))
+    if not shutil.which("unar"):
+        missing.append(("unar", "unar"))
     if not missing:
         return True
 
@@ -54,12 +58,12 @@ def _ensure_dependencies():
         subprocess.run(_with_sudo(["apt-get", "update"]))
         return subprocess.run(_with_sudo(["apt-get", "install", "-y"] + pkgs)).returncode == 0
     for mgr, pkg_map in (
-        ("dnf", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick", "7z": "p7zip-plugins"}),
-        ("yum", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick", "7z": "p7zip-plugins"}),
-        ("pacman", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip"}),
-        ("apk", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip"}),
-        ("brew", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip"}),
-        ("choco", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "7zip"}),
+        ("dnf", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick", "7z": "p7zip-plugins", "unar": "unar"}),
+        ("yum", {"ffmpeg": "ffmpeg", "imagemagick": "ImageMagick", "7z": "p7zip-plugins", "unar": "unar"}),
+        ("pacman", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip", "unar": "unar"}),
+        ("apk", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip", "unar": "unar"}),
+        ("brew", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "p7zip", "unar": "unar"}),
+        ("choco", {"ffmpeg": "ffmpeg", "imagemagick": "imagemagick", "7z": "7zip", "unar": "unar"}),
     ):
         if shutil.which(mgr):
             pkgs = [pkg_map[k] for k, _ in missing]
@@ -91,6 +95,7 @@ except ImportError:
     from rich.text import Text
 
 import convert
+import extract
 import img_compress
 
 
@@ -947,6 +952,317 @@ def shutdown_colab_runtime():
         print(f"Tidak bisa mematikan runtime otomatis: {error}", flush=True)
 
 
+_ARCHIVE_EXTS = (".zip", ".7z", ".rar")
+
+
+def _archive_group_key(filename):
+    lower = filename.lower()
+    for pattern in (
+        r"^(.+)\.part\d+\.rar$",
+        r"^(.+)\.r\d+$",
+        r"^(.+)\.7z\.\d+$",
+        r"^(.+)\.zip\.\d+$",
+        r"^(.+)\.z\d+$",
+    ):
+        match = re.match(pattern, lower)
+        if match:
+            return ("archive", match.group(1))
+    if lower.endswith(_ARCHIVE_EXTS):
+        return ("archive", os.path.splitext(lower)[0])
+    return ("file", filename)
+
+
+def _group_source_entries(source_dir):
+    if not os.path.isdir(source_dir):
+        return []
+    units = []
+    grouped_files = {}
+    for name in sorted(os.listdir(source_dir)):
+        if name.startswith("."):
+            continue
+        full_path = os.path.join(source_dir, name)
+        if os.path.isdir(full_path):
+            units.append(("dir", [name]))
+        elif os.path.isfile(full_path):
+            kind, key = _archive_group_key(name)
+            grouped_files.setdefault((kind, key), []).append(name)
+    for (kind, _), names in grouped_files.items():
+        units.append((kind, sorted(names)))
+    return units
+
+
+def _merge_move_dir(src_dir, dst_dir):
+    if not os.path.exists(dst_dir):
+        shutil.move(src_dir, dst_dir)
+        return
+    for name in os.listdir(src_dir):
+        src_item = os.path.join(src_dir, name)
+        dst_item = os.path.join(dst_dir, name)
+        if os.path.isdir(src_item) and os.path.isdir(dst_item):
+            _merge_move_dir(src_item, dst_item)
+        else:
+            if os.path.exists(dst_item):
+                if os.path.isdir(dst_item):
+                    shutil.rmtree(dst_item)
+                else:
+                    os.remove(dst_item)
+            shutil.move(src_item, dst_item)
+    shutil.rmtree(src_dir, ignore_errors=True)
+
+
+def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
+                       max_bytes=MAX_GROUP_BYTES, backup=True,
+                       cleanup_source=True, shutdown=False, quiet=None,
+                       video_converter=None, image_compressor=None,
+                       extractor=None):
+    source_dir = os.path.abspath(source_dir)
+    work_dir = os.path.abspath(work_dir)
+    if quiet is None:
+        quiet = is_colab()
+    video_converter = video_converter or convert.convert_all_ts_files
+    image_compressor = image_compressor or img_compress.compress_images
+    extractor = extractor or extract.extract_archive
+
+    if not os.path.isdir(source_dir):
+        print(f"Folder sumber tidak ditemukan: {source_dir}", flush=True)
+        return False
+
+    os.makedirs(work_dir, exist_ok=True)
+    staging_dir = os.path.join(work_dir, ".staging")
+    extracting_dir = os.path.join(work_dir, ".extracting")
+    os.makedirs(staging_dir, exist_ok=True)
+    os.makedirs(extracting_dir, exist_ok=True)
+
+    password = _read_path_password(work_dir)
+    units = _group_source_entries(source_dir)
+    total_units = len(units)
+    print(f"Pipeline dimulai: {total_units} item dari sumber.", flush=True)
+
+    extract_queue = queue.Queue()
+    convert_queue = queue.Queue()
+    copy_errors = []
+    extract_errors = []
+
+    def _copy_worker():
+        try:
+            for idx, (kind, names) in enumerate(units, start=1):
+                staged_paths = []
+                for name in names:
+                    src_item = os.path.join(source_dir, name)
+                    stg_item = os.path.join(staging_dir, name)
+                    if os.path.isdir(src_item):
+                        if os.path.exists(stg_item):
+                            shutil.rmtree(stg_item)
+                        shutil.copytree(src_item, stg_item)
+                    else:
+                        shutil.copy2(src_item, stg_item)
+                    staged_paths.append((name, stg_item))
+
+                ready_paths = []
+                for name, stg_item in staged_paths:
+                    dst_item = os.path.join(work_dir, name)
+                    if os.path.isdir(stg_item):
+                        _merge_move_dir(stg_item, dst_item)
+                    else:
+                        if os.path.exists(dst_item):
+                            os.remove(dst_item)
+                        shutil.move(stg_item, dst_item)
+                    ready_paths.append(dst_item)
+
+                print(f"[copy] {idx}/{total_units}: siap", flush=True)
+                extract_queue.put((idx, kind, ready_paths))
+        except Exception as error:
+            copy_errors.append(error)
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            extract_queue.put(None)
+
+    def _extract_worker():
+        try:
+            while True:
+                item = extract_queue.get()
+                if item is None:
+                    break
+                idx, kind, ready_paths = item
+                try:
+                    if kind == "archive":
+                        job_dir = os.path.join(extracting_dir, f"job_{idx}")
+                        os.makedirs(job_dir, exist_ok=True)
+                        moved_paths = []
+                        main_part = None
+                        for p in ready_paths:
+                            dst = os.path.join(job_dir, os.path.basename(p))
+                            shutil.move(p, dst)
+                            moved_paths.append(dst)
+                            if extract.is_main_part(os.path.basename(dst)):
+                                main_part = dst
+
+                        if main_part:
+                            base_name = extract.get_extract_folder_name(
+                                os.path.basename(main_part)
+                            )
+                            ok = extractor(
+                                main_part,
+                                password=password,
+                                interactive=False,
+                                quiet=quiet,
+                            )
+                            extracted_src = os.path.join(job_dir, base_name)
+                            if ok and os.path.isdir(extracted_src):
+                                target_dir = os.path.join(work_dir, base_name)
+                                _merge_move_dir(extracted_src, target_dir)
+                                shutil.rmtree(job_dir, ignore_errors=True)
+                                print(f"[extract] {idx}/{total_units}: selesai", flush=True)
+                                convert_queue.put(("dir", target_dir))
+                                continue
+
+                        # Fallback: kembalikan file ke work_dir jika gagal extract
+                        for mp in moved_paths:
+                            if os.path.exists(mp):
+                                shutil.move(mp, os.path.join(work_dir, os.path.basename(mp)))
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        print(f"[extract] {idx}/{total_units}: dilewati", flush=True)
+                    elif kind == "dir":
+                        dir_path = ready_paths[0]
+                        for root, _, files in os.walk(dir_path):
+                            for filename in sorted(files):
+                                if extract.is_main_part(filename):
+                                    fpath = os.path.join(root, filename)
+                                    if os.path.isfile(fpath):
+                                        extractor(
+                                            fpath,
+                                            password=password,
+                                            interactive=False,
+                                            quiet=quiet,
+                                        )
+                        convert_queue.put(("dir", dir_path))
+                    else:
+                        for p in ready_paths:
+                            convert_queue.put(("file", p))
+                except Exception as error:
+                    extract_errors.append(error)
+        finally:
+            shutil.rmtree(extracting_dir, ignore_errors=True)
+            convert_queue.put(None)
+
+    copy_thread = threading.Thread(target=_copy_worker, daemon=True)
+    extract_thread = threading.Thread(target=_extract_worker, daemon=True)
+    copy_thread.start()
+    extract_thread.start()
+
+    grand_before = 0
+    grand_after = 0
+    done_count = 0
+    skipped_count = 0
+    failed_count = 0
+
+    def _on_progress(event):
+        nonlocal done_count, skipped_count, failed_count
+        if event.stage not in ("video", "image"):
+            return
+        if event.status not in TERMINAL_STATUSES:
+            return
+        if event.status == "completed":
+            done_count += 1
+        elif event.status == "skipped":
+            skipped_count += 1
+        elif event.status == "failed":
+            failed_count += 1
+        total_seen = done_count + skipped_count + failed_count
+        print(
+            f"proses {total_seen} skipped:{skipped_count} done:{done_count}",
+            flush=True,
+        )
+
+    while True:
+        task = convert_queue.get()
+        if task is None:
+            break
+        kind, target_path = task
+        if kind == "dir":
+            grand_before += _folder_total_bytes(target_path)
+            with open(os.devnull, "w", encoding="utf-8") as devnull:
+                ctx_out = redirect_stdout(devnull) if quiet else redirect_stdout(sys.stdout)
+                ctx_err = redirect_stderr(devnull) if quiet else redirect_stderr(sys.stderr)
+                with ctx_out, ctx_err:
+                    try:
+                        video_converter(
+                            target_path,
+                            threads=convert.default_threads(),
+                            cpu_quota=convert.default_cpu_quota(),
+                            progress_callback=_on_progress,
+                        )
+                    except Exception as error:
+                        print(f"Error video: {error}", file=sys.__stdout__, flush=True)
+                    try:
+                        image_compressor(target_path, progress_callback=_on_progress)
+                    except Exception as error:
+                        print(f"Error gambar: {error}", file=sys.__stdout__, flush=True)
+            grand_after += _folder_total_bytes(target_path)
+        else:
+            grand_before += _entry_size_bytes(target_path)
+            lower = target_path.lower()
+            if lower.endswith(convert.VIDEO_EXT) and "recode" not in os.path.basename(lower):
+                base_name, _ = os.path.splitext(target_path)
+                recode_path = f"{base_name}_recode.mp4"
+                with open(os.devnull, "w", encoding="utf-8") as devnull:
+                    ctx_out = redirect_stdout(devnull) if quiet else redirect_stdout(sys.stdout)
+                    ctx_err = redirect_stderr(devnull) if quiet else redirect_stderr(sys.stderr)
+                    with ctx_out, ctx_err:
+                        convert.convert_ts_to_mp4(
+                            target_path,
+                            threads=convert.default_threads(),
+                            cpu_quota=convert.default_cpu_quota(),
+                            progress_callback=_on_progress,
+                        )
+                if not os.path.isfile(target_path) and os.path.isfile(recode_path):
+                    grand_after += _entry_size_bytes(recode_path)
+                else:
+                    grand_after += _entry_size_bytes(target_path)
+            else:
+                grand_after += _entry_size_bytes(target_path)
+
+    copy_thread.join()
+    extract_thread.join()
+
+    if copy_errors:
+        print(f"Peringatan error copy: {copy_errors[0]}", flush=True)
+    if extract_errors:
+        print(f"Peringatan error extract: {extract_errors[0]}", flush=True)
+
+    if grand_before > 0:
+        saved_pct = (grand_before - grand_after) / grand_before * 100
+        print(
+            f"Total penghematan: {_format_size(grand_before)} -> "
+            f"{_format_size(grand_after)} (hemat {saved_pct:.1f}%)",
+            flush=True,
+        )
+
+    ok = True
+    if backup:
+        ok = archive_and_backup_path(
+            work_dir, backup_root=backup_root, max_bytes=max_bytes, quiet=quiet
+        )
+        if ok and cleanup_source and not copy_errors:
+            dest_dir = os.path.join(backup_root, os.path.basename(work_dir))
+            has_archives = any(
+                ".7z" in name.lower()
+                for name in os.listdir(dest_dir)
+            ) if os.path.isdir(dest_dir) else False
+            if has_archives:
+                for item in os.listdir(source_dir):
+                    item_path = os.path.join(source_dir, item)
+                    if os.path.isdir(item_path):
+                        shutil.rmtree(item_path)
+                    else:
+                        os.remove(item_path)
+                print("Isi folder sumber telah dibersihkan setelah backup terverifikasi.", flush=True)
+
+    if shutdown:
+        shutdown_colab_runtime()
+    return ok
+
+
 def main():
     if "--background" in sys.argv or "-b" in sys.argv:
         child_args = [arg for arg in sys.argv[1:] if arg not in ("--background", "-b")]
@@ -970,6 +1286,23 @@ def main():
     _ensure_dependencies()
     backup = "--no-backup" not in sys.argv
     shutdown = "--shutdown" in sys.argv
+
+    if "--pipeline" in sys.argv:
+        idx = sys.argv.index("--pipeline")
+        positional = [
+            arg for arg in sys.argv[idx + 1:] if not arg.startswith("-")
+        ]
+        source_dir = positional[0] if len(positional) >= 1 else "/content/drive/MyDrive/backup/colab_belum"
+        work_dir = positional[1] if len(positional) >= 2 else "/content/colab"
+        run_colab_pipeline(
+            source_dir,
+            work_dir,
+            backup=backup,
+            cleanup_source=("--keep-source" not in sys.argv),
+            shutdown=shutdown,
+        )
+        return
+
     plain = is_colab() or "--plain" in sys.argv
     if plain:
         try:

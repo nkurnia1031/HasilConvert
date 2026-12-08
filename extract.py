@@ -127,8 +127,12 @@ def get_extract_folder_name(filename):
 # =============================
 # RUN COMMAND
 # =============================
-def run_extract(cmd, folder):
-    result = subprocess.run(cmd, cwd=folder)
+def run_extract(cmd, folder, quiet=False):
+    kwargs = {"cwd": folder}
+    if quiet:
+        kwargs["stdout"] = subprocess.DEVNULL
+        kwargs["stderr"] = subprocess.DEVNULL
+    result = subprocess.run(cmd, **kwargs)
     return result.returncode == 0
 
 
@@ -149,7 +153,8 @@ def cleanup_empty_directory(path):
 # =============================
 # INTERACTIVE PASSWORD LOOP
 # =============================
-def try_extract_with_prompt(filepath, cmd_builder, default_password):
+def try_extract_with_prompt(filepath, cmd_builder, default_password,
+                            interactive=True, quiet=False):
     folder = os.path.abspath(os.path.dirname(filepath) or '.')
     filename = os.path.basename(filepath)
 
@@ -160,17 +165,19 @@ def try_extract_with_prompt(filepath, cmd_builder, default_password):
     while True:
         cmd = cmd_builder(password)
 
-        print('=' * 60)
-        print(f'[+] Extracting : {filename}')
-        print(f'[+] Password   : {password}')
-        print('-' * 60)
+        if not quiet:
+            print('=' * 60)
+            print(f'[+] Extracting : {filename}')
+            print(f'[+] Password   : {password}')
+            print('-' * 60)
 
-        success = run_extract(cmd, folder)
+        success = run_extract(cmd, folder, quiet=quiet)
 
         if success:
             return True
 
-        print('[x] Password salah / extract gagal')
+        if not quiet:
+            print('[x] Password salah / extract gagal')
 
         tried.add(password)
 
@@ -184,11 +191,16 @@ def try_extract_with_prompt(filepath, cmd_builder, default_password):
 
                 # Pastikan password dari .pass tidak kosong dan belum pernah dicoba
                 if dot_password and dot_password not in tried:
-                    print(f'[!] Menemukan file .pass, mencoba password: {dot_password}')
+                    if not quiet:
+                        print(f'[!] Menemukan file .pass, mencoba password: {dot_password}')
                     password = dot_password
                     continue
             except Exception as e:
-                print(f'[!] Gagal membaca file .pass: {e}')
+                if not quiet:
+                    print(f'[!] Gagal membaca file .pass: {e}')
+
+        if not interactive:
+            return False
 
         # ===== USER INPUT =====
         new_pass = input('[?] Masukkan password baru (kosong = skip): ').strip()
@@ -207,14 +219,15 @@ def try_extract_with_prompt(filepath, cmd_builder, default_password):
 # =============================
 # EXTRACTION
 # =============================
-def extract_archive(filepath, password=None):
+def extract_archive(filepath, password=None, interactive=True, quiet=False):
     filepath = os.path.abspath(filepath)
     folder = os.path.dirname(filepath)
     filename = os.path.basename(filepath)
 
     if not is_main_part(filename):
-        print(f'[!] Skip non-main part: {filename}')
-        return
+        if not quiet:
+            print(f'[!] Skip non-main part: {filename}')
+        return False
 
     if password is None:
         password = get_folder_password(folder)
@@ -247,23 +260,30 @@ def extract_archive(filepath, password=None):
             ]
 
     else:
-        return
+        return False
 
-    success = try_extract_with_prompt(filepath, builder, password)
+    success = try_extract_with_prompt(
+        filepath, builder, password, interactive=interactive, quiet=quiet
+    )
 
     if success:
-        print('[OK] Extract berhasil')
+        if not quiet:
+            print('[OK] Extract berhasil')
 
         parts = get_multipart_group(filepath)
 
         for part in parts:
             try:
                 os.remove(part)
-                print(f'[OK] Hapus: {os.path.basename(part)}')
+                if not quiet:
+                    print(f'[OK] Hapus: {os.path.basename(part)}')
             except Exception as e:
-                print(f'[!] Gagal hapus {part}: {e}')
+                if not quiet:
+                    print(f'[!] Gagal hapus {part}: {e}')
+        return True
     elif not extract_dir_preexisting:
         cleanup_empty_directory(extract_dir)
+    return False
 
 
 # =============================

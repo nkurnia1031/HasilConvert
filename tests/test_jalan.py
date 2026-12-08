@@ -488,6 +488,72 @@ class JalanTests(unittest.TestCase):
 
         self.assertEqual(unassign_called, [True])
 
+    def test_run_colab_pipeline_streams_copy_extract_convert_and_cleans_source(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab"
+            backup_root = root / "drive_hasil"
+            source_dir.mkdir()
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("secret\n", encoding="utf-8")
+            (source_dir / "pack.zip").write_bytes(b"zipbytes")
+
+            events = []
+
+            def fake_extract(filepath, password=None, interactive=True, quiet=False):
+                events.append(("extract", os.path.basename(filepath), password))
+                out_dir = Path(filepath).parent / "pack"
+                out_dir.mkdir(exist_ok=True)
+                (out_dir / "video.mp4").write_bytes(b"video")
+                os.remove(filepath)
+                return True
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                events.append(("convert", os.path.basename(path)))
+                v = Path(path) / "video.mp4"
+                progress_callback(ProgressEvent(str(v), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                events.append(("image", os.path.basename(path)))
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(jalan.subprocess, "run", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fake_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(
+                events,
+                [
+                    ("extract", "pack.zip", "secret"),
+                    ("convert", "pack"),
+                    ("image", "pack"),
+                ],
+            )
+            self.assertEqual(list(source_dir.iterdir()), [])
+            self.assertTrue((backup_root / "colab" / "group 1.7z.001").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
