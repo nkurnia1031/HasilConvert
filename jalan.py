@@ -1014,11 +1014,14 @@ def _merge_move_dir(src_dir, dst_dir):
 class ColabLiveDisplay:
     """In-place HTML realtime dashboard for Google Colab (with plain text fallback)."""
 
-    def __init__(self, total_units=0):
+    def __init__(self, total_units=0, total_copy_bytes=0):
         self.total_units = total_units
+        self.total_copy_bytes = total_copy_bytes
         self.copy_done = 0
         self.copy_bytes = 0
+        self.live_staging_bytes = 0
         self.extract_done = 0
+        self.live_extract_bytes = 0
         self.folders_discovered = 0
         self.folders_done = 0
         self.files_discovered = 0
@@ -1027,8 +1030,10 @@ class ColabLiveDisplay:
         self.done = 0
         self.skipped = 0
         self.failed = 0
+        self.active_files = {}
         self.before_bytes = 0
         self.after_bytes = 0
+        self.live_convert_bytes = 0
         self.phase = "Menyiapkan pipeline..."
         self._start_time = time.monotonic()
         self._last_update = 0.0
@@ -1068,11 +1073,36 @@ class ColabLiveDisplay:
 
     def _render_html(self):
         processed = self.done + self.skipped + self.failed
-        copy_pct = (self.copy_done / self.total_units * 100) if self.total_units else 0.0
+        current_copy_bytes = self.copy_bytes + self.live_staging_bytes
+        if self.total_copy_bytes > 0:
+            copy_pct = min(100.0, current_copy_bytes / self.total_copy_bytes * 100)
+            copy_label = (
+                f"{self.copy_done}/{self.total_units} item "
+                f"({_format_size(current_copy_bytes)} / {_format_size(self.total_copy_bytes)})"
+            )
+        else:
+            copy_pct = (self.copy_done / self.total_units * 100) if self.total_units else 0.0
+            copy_label = f"{self.copy_done}/{self.total_units} item ({_format_size(current_copy_bytes)})"
+
         extract_pct = (self.extract_done / self.total_units * 100) if self.total_units else 0.0
-        file_pct = (processed / self.files_discovered * 100) if self.files_discovered else 0.0
+        extract_extra = (
+            f" ({_format_size(self.live_extract_bytes)})"
+            if self.live_extract_bytes > 0
+            else ""
+        )
+
+        active_frac = sum(self.active_files.values()) / 100.0
+        file_pct = (
+            min(100.0, (processed + active_frac) / self.files_discovered * 100)
+            if self.files_discovered
+            else 0.0
+        )
+        active_count = len(self.active_files)
+        active_label = f" · aktif {active_count}" if active_count else ""
+
+        current_after = self.after_bytes + self.live_convert_bytes
         saved_pct = (
-            (self.before_bytes - self.after_bytes) / self.before_bytes * 100
+            (self.before_bytes - current_after) / self.before_bytes * 100
             if self.before_bytes > 0
             else 0.0
         )
@@ -1087,21 +1117,21 @@ class ColabLiveDisplay:
             "</div>"
             "<div style='display:grid;gap:8px;font-size:12px;'>"
             f"<div><div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
-            f"<span>Copy Drive</span><span>{self.copy_done}/{self.total_units} item ({_format_size(self.copy_bytes)})</span></div>"
+            f"<span>Copy Drive</span><span>{copy_label}</span></div>"
             f"{self._bar(copy_pct, '#3b82f6')}</div>"
             f"<div><div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
-            f"<span>Extract</span><span>{self.extract_done}/{self.total_units} item</span></div>"
+            f"<span>Extract</span><span>{self.extract_done}/{self.total_units} item{extract_extra}</span></div>"
             f"{self._bar(extract_pct, '#a855f7')}</div>"
             f"<div><div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
             f"<span>Convert &amp; Compress</span><span>{processed}/{self.files_discovered} file "
-            f"(folder {self.folders_done}/{self.folders_discovered})</span></div>"
+            f"(folder {self.folders_done}/{self.folders_discovered}{active_label}) · {file_pct:.0f}%</span></div>"
             f"{self._bar(file_pct, '#10b981')}</div>"
             "</div>"
             "<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px;"
             "padding-top:10px;border-top:1px solid #2e3444;font-size:12px;'>"
             f"<div><span style='color:#9ca3af;'>Media:</span> {self.videos_discovered} video, {self.images_discovered} gambar</div>"
             f"<div><span style='color:#9ca3af;'>Status:</span> done {self.done} · skip {self.skipped} · fail {self.failed}</div>"
-            f"<div><span style='color:#9ca3af;'>Ukuran:</span> {_format_size(self.before_bytes)} &rarr; {_format_size(self.after_bytes)} ({saved_pct:.1f}%)</div>"
+            f"<div><span style='color:#9ca3af;'>Ukuran:</span> {_format_size(self.before_bytes)} &rarr; {_format_size(current_after)} ({saved_pct:.1f}%)</div>"
             "</div>"
             "</div>"
         )
@@ -1144,7 +1174,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     password = _read_path_password(work_dir)
     units = _group_source_entries(source_dir)
     total_units = len(units)
-    dashboard = ColabLiveDisplay(total_units=total_units)
+    total_copy_bytes = _folder_total_bytes(source_dir)
+    dashboard = ColabLiveDisplay(
+        total_units=total_units,
+        total_copy_bytes=total_copy_bytes,
+    )
     dashboard.phase = "Copy, Extract & Convert"
     dashboard.refresh(
         force=True,
@@ -1155,6 +1189,24 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     convert_queue = queue.Queue()
     copy_errors = []
     extract_errors = []
+    active_convert_dir = [None]
+    stop_ticker = threading.Event()
+
+    def _ticker_worker():
+        while not stop_ticker.wait(1.0):
+            staging_bytes = _folder_total_bytes(staging_dir) if os.path.isdir(staging_dir) else 0
+            extract_bytes = _folder_total_bytes(extracting_dir) if os.path.isdir(extracting_dir) else 0
+            conv_dir = active_convert_dir[0]
+            conv_bytes = _folder_total_bytes(conv_dir) if conv_dir and os.path.isdir(conv_dir) else 0
+            with dashboard._lock:
+                dashboard.live_staging_bytes = staging_bytes
+                dashboard.live_extract_bytes = extract_bytes
+                dashboard.live_convert_bytes = conv_bytes
+            dashboard.refresh(force=True)
+
+    ticker_thread = threading.Thread(target=_ticker_worker, daemon=True)
+    if dashboard.is_html:
+        ticker_thread.start()
 
     def _enqueue_convert(kind, path):
         if kind == "dir":
@@ -1205,6 +1257,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 with dashboard._lock:
                     dashboard.copy_done += 1
                     dashboard.copy_bytes += unit_bytes
+                    dashboard.live_staging_bytes = 0
                 dashboard.refresh(
                     text_line=f"[copy] {idx}/{total_units}: siap ({_format_size(unit_bytes)})"
                 )
@@ -1252,6 +1305,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 shutil.rmtree(job_dir, ignore_errors=True)
                                 with dashboard._lock:
                                     dashboard.extract_done += 1
+                                    dashboard.live_extract_bytes = 0
                                 dashboard.refresh(
                                     text_line=f"[extract] {idx}/{total_units}: selesai"
                                 )
@@ -1265,6 +1319,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         shutil.rmtree(job_dir, ignore_errors=True)
                         with dashboard._lock:
                             dashboard.extract_done += 1
+                            dashboard.live_extract_bytes = 0
                         dashboard.refresh(
                             text_line=f"[extract] {idx}/{total_units}: dilewati"
                         )
@@ -1283,11 +1338,13 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                         )
                         with dashboard._lock:
                             dashboard.extract_done += 1
+                            dashboard.live_extract_bytes = 0
                         dashboard.refresh()
                         _enqueue_convert("dir", dir_path)
                     else:
                         with dashboard._lock:
                             dashboard.extract_done += 1
+                            dashboard.live_extract_bytes = 0
                         dashboard.refresh()
                         for p in ready_paths:
                             _enqueue_convert("file", p)
@@ -1308,9 +1365,21 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     def _on_progress(event):
         if event.stage not in ("video", "image"):
             return
+        if event.status == "started":
+            with dashboard._lock:
+                dashboard.active_files[event.path] = 0.0
+            dashboard.refresh()
+            return
+        if event.status == "progress":
+            if event.percent is not None:
+                with dashboard._lock:
+                    dashboard.active_files[event.path] = float(event.percent)
+                dashboard.refresh()
+            return
         if event.status not in TERMINAL_STATUSES:
             return
         with dashboard._lock:
+            dashboard.active_files.pop(event.path, None)
             if event.status == "completed":
                 dashboard.done += 1
             elif event.status == "skipped":
@@ -1325,72 +1394,81 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             text_line=f"proses {processed}/{total_files} skipped:{skipped} done:{done}"
         )
 
-    while True:
-        task = convert_queue.get()
-        if task is None:
-            break
-        kind, target_path = task
-        if kind == "dir":
-            item_before = _folder_total_bytes(target_path)
-            grand_before += item_before
-            with dashboard._lock:
-                dashboard.before_bytes = grand_before
-            dashboard.refresh()
-            with open(os.devnull, "w", encoding="utf-8") as devnull:
-                ctx_out = redirect_stdout(devnull) if quiet else redirect_stdout(sys.stdout)
-                ctx_err = redirect_stderr(devnull) if quiet else redirect_stderr(sys.stderr)
-                with ctx_out, ctx_err:
-                    try:
-                        video_converter(
-                            target_path,
-                            threads=convert.default_threads(),
-                            cpu_quota=convert.default_cpu_quota(),
-                            progress_callback=_on_progress,
-                        )
-                    except Exception as error:
-                        print(f"Error video: {error}", file=sys.__stdout__, flush=True)
-                    try:
-                        image_compressor(target_path, progress_callback=_on_progress)
-                    except Exception as error:
-                        print(f"Error gambar: {error}", file=sys.__stdout__, flush=True)
-            item_after = _folder_total_bytes(target_path)
-            grand_after += item_after
-            with dashboard._lock:
-                dashboard.folders_done += 1
-                dashboard.after_bytes = grand_after
-            dashboard.refresh(force=True)
-        else:
-            item_before = _entry_size_bytes(target_path)
-            grand_before += item_before
-            with dashboard._lock:
-                dashboard.before_bytes = grand_before
-            dashboard.refresh()
-            lower = target_path.lower()
-            if lower.endswith(convert.VIDEO_EXT) and "recode" not in os.path.basename(lower):
-                base_name, _ = os.path.splitext(target_path)
-                recode_path = f"{base_name}_recode.mp4"
+    try:
+        while True:
+            task = convert_queue.get()
+            if task is None:
+                break
+            kind, target_path = task
+            if kind == "dir":
+                item_before = _folder_total_bytes(target_path)
+                grand_before += item_before
+                active_convert_dir[0] = target_path
+                with dashboard._lock:
+                    dashboard.before_bytes = grand_before
+                    dashboard.live_convert_bytes = item_before
+                dashboard.refresh(force=True)
                 with open(os.devnull, "w", encoding="utf-8") as devnull:
                     ctx_out = redirect_stdout(devnull) if quiet else redirect_stdout(sys.stdout)
                     ctx_err = redirect_stderr(devnull) if quiet else redirect_stderr(sys.stderr)
                     with ctx_out, ctx_err:
-                        convert.convert_ts_to_mp4(
-                            target_path,
-                            threads=convert.default_threads(),
-                            cpu_quota=convert.default_cpu_quota(),
-                            progress_callback=_on_progress,
-                        )
-                if not os.path.isfile(target_path) and os.path.isfile(recode_path):
-                    grand_after += _entry_size_bytes(recode_path)
+                        try:
+                            video_converter(
+                                target_path,
+                                threads=convert.default_threads(),
+                                cpu_quota=convert.default_cpu_quota(),
+                                progress_callback=_on_progress,
+                            )
+                        except Exception as error:
+                            print(f"Error video: {error}", file=sys.__stdout__, flush=True)
+                        try:
+                            image_compressor(target_path, progress_callback=_on_progress)
+                        except Exception as error:
+                            print(f"Error gambar: {error}", file=sys.__stdout__, flush=True)
+                active_convert_dir[0] = None
+                item_after = _folder_total_bytes(target_path)
+                grand_after += item_after
+                with dashboard._lock:
+                    dashboard.folders_done += 1
+                    dashboard.live_convert_bytes = 0
+                    dashboard.after_bytes = grand_after
+                dashboard.refresh(force=True)
+            else:
+                item_before = _entry_size_bytes(target_path)
+                grand_before += item_before
+                with dashboard._lock:
+                    dashboard.before_bytes = grand_before
+                dashboard.refresh(force=True)
+                lower = target_path.lower()
+                if lower.endswith(convert.VIDEO_EXT) and "recode" not in os.path.basename(lower):
+                    base_name, _ = os.path.splitext(target_path)
+                    recode_path = f"{base_name}_recode.mp4"
+                    with open(os.devnull, "w", encoding="utf-8") as devnull:
+                        ctx_out = redirect_stdout(devnull) if quiet else redirect_stdout(sys.stdout)
+                        ctx_err = redirect_stderr(devnull) if quiet else redirect_stderr(sys.stderr)
+                        with ctx_out, ctx_err:
+                            convert.convert_ts_to_mp4(
+                                target_path,
+                                threads=convert.default_threads(),
+                                cpu_quota=convert.default_cpu_quota(),
+                                progress_callback=_on_progress,
+                            )
+                    if not os.path.isfile(target_path) and os.path.isfile(recode_path):
+                        grand_after += _entry_size_bytes(recode_path)
+                    else:
+                        grand_after += _entry_size_bytes(target_path)
                 else:
                     grand_after += _entry_size_bytes(target_path)
-            else:
-                grand_after += _entry_size_bytes(target_path)
-            with dashboard._lock:
-                dashboard.after_bytes = grand_after
-            dashboard.refresh(force=True)
+                with dashboard._lock:
+                    dashboard.after_bytes = grand_after
+                dashboard.refresh(force=True)
 
-    copy_thread.join()
-    extract_thread.join()
+        copy_thread.join()
+        extract_thread.join()
+    finally:
+        stop_ticker.set()
+        if ticker_thread.is_alive():
+            ticker_thread.join(timeout=2.0)
 
     if copy_errors:
         print(f"Peringatan error copy: {copy_errors[0]}", flush=True)
