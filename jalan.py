@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -1010,6 +1011,113 @@ def _merge_move_dir(src_dir, dst_dir):
     shutil.rmtree(src_dir, ignore_errors=True)
 
 
+class ColabLiveDisplay:
+    """In-place HTML realtime dashboard for Google Colab (with plain text fallback)."""
+
+    def __init__(self, total_units=0):
+        self.total_units = total_units
+        self.copy_done = 0
+        self.copy_bytes = 0
+        self.extract_done = 0
+        self.folders_discovered = 0
+        self.folders_done = 0
+        self.files_discovered = 0
+        self.videos_discovered = 0
+        self.images_discovered = 0
+        self.done = 0
+        self.skipped = 0
+        self.failed = 0
+        self.before_bytes = 0
+        self.after_bytes = 0
+        self.phase = "Menyiapkan pipeline..."
+        self._start_time = time.monotonic()
+        self._last_update = 0.0
+        self._lock = threading.Lock()
+        self._handle = None
+        self._html_cls = None
+        try:
+            from IPython import get_ipython
+            from IPython.display import HTML, display
+
+            if get_ipython() is not None:
+                self._html_cls = HTML
+                self._handle = display(HTML(self._render_html()), display_id=True)
+        except Exception:
+            self._handle = None
+
+    @property
+    def is_html(self):
+        return self._handle is not None and self._html_cls is not None
+
+    def _elapsed_str(self):
+        secs = max(0, int(time.monotonic() - self._start_time))
+        mins, rem = divmod(secs, 60)
+        hours, mins = divmod(mins, 60)
+        if hours:
+            return f"{hours:02d}:{mins:02d}:{rem:02d}"
+        return f"{mins:02d}:{rem:02d}"
+
+    @staticmethod
+    def _bar(pct, color):
+        pct = min(100.0, max(0.0, pct))
+        return (
+            "<div style='background:#2b2f3a;border-radius:6px;height:10px;overflow:hidden;'>"
+            f"<div style='width:{pct:.1f}%;background:{color};height:100%;'></div>"
+            "</div>"
+        )
+
+    def _render_html(self):
+        processed = self.done + self.skipped + self.failed
+        copy_pct = (self.copy_done / self.total_units * 100) if self.total_units else 0.0
+        extract_pct = (self.extract_done / self.total_units * 100) if self.total_units else 0.0
+        file_pct = (processed / self.files_discovered * 100) if self.files_discovered else 0.0
+        saved_pct = (
+            (self.before_bytes - self.after_bytes) / self.before_bytes * 100
+            if self.before_bytes > 0
+            else 0.0
+        )
+        return (
+            "<div style='font-family:ui-sans-serif,system-ui,sans-serif;background:#161922;"
+            "color:#e5e7eb;border:1px solid #2e3444;border-radius:10px;padding:14px 16px;"
+            "max-width:680px;line-height:1.45;'>"
+            "<div style='display:flex;justify-content:space-between;align-items:center;"
+            "margin-bottom:10px;'>"
+            f"<strong style='font-size:14px;color:#fff;'>HasilConvert · {self.phase}</strong>"
+            f"<span style='font-size:12px;color:#9ca3af;'>Waktu: {self._elapsed_str()}</span>"
+            "</div>"
+            "<div style='display:grid;gap:8px;font-size:12px;'>"
+            f"<div><div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
+            f"<span>Copy Drive</span><span>{self.copy_done}/{self.total_units} item ({_format_size(self.copy_bytes)})</span></div>"
+            f"{self._bar(copy_pct, '#3b82f6')}</div>"
+            f"<div><div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
+            f"<span>Extract</span><span>{self.extract_done}/{self.total_units} item</span></div>"
+            f"{self._bar(extract_pct, '#a855f7')}</div>"
+            f"<div><div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
+            f"<span>Convert &amp; Compress</span><span>{processed}/{self.files_discovered} file "
+            f"(folder {self.folders_done}/{self.folders_discovered})</span></div>"
+            f"{self._bar(file_pct, '#10b981')}</div>"
+            "</div>"
+            "<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px;"
+            "padding-top:10px;border-top:1px solid #2e3444;font-size:12px;'>"
+            f"<div><span style='color:#9ca3af;'>Media:</span> {self.videos_discovered} video, {self.images_discovered} gambar</div>"
+            f"<div><span style='color:#9ca3af;'>Status:</span> done {self.done} · skip {self.skipped} · fail {self.failed}</div>"
+            f"<div><span style='color:#9ca3af;'>Ukuran:</span> {_format_size(self.before_bytes)} &rarr; {_format_size(self.after_bytes)} ({saved_pct:.1f}%)</div>"
+            "</div>"
+            "</div>"
+        )
+
+    def refresh(self, force=False, text_line=None):
+        with self._lock:
+            now = time.monotonic()
+            if self.is_html:
+                if not force and (now - self._last_update) < 0.25:
+                    return
+                self._last_update = now
+                self._handle.update(self._html_cls(self._render_html()))
+            elif text_line:
+                print(text_line, flush=True)
+
+
 def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                        max_bytes=MAX_GROUP_BYTES, backup=True,
                        cleanup_source=True, shutdown=False, quiet=None,
@@ -1036,17 +1144,41 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     password = _read_path_password(work_dir)
     units = _group_source_entries(source_dir)
     total_units = len(units)
-    print(f"Pipeline dimulai: {total_units} item dari sumber.", flush=True)
+    dashboard = ColabLiveDisplay(total_units=total_units)
+    dashboard.phase = "Copy, Extract & Convert"
+    dashboard.refresh(
+        force=True,
+        text_line=f"Pipeline dimulai: {total_units} item dari sumber.",
+    )
 
     extract_queue = queue.Queue()
     convert_queue = queue.Queue()
     copy_errors = []
     extract_errors = []
 
+    def _enqueue_convert(kind, path):
+        if kind == "dir":
+            vids, imgs, _ = discover_media(path)
+            with dashboard._lock:
+                dashboard.folders_discovered += 1
+                dashboard.videos_discovered += len(vids)
+                dashboard.images_discovered += len(imgs)
+                dashboard.files_discovered += len(vids) + len(imgs)
+        else:
+            with dashboard._lock:
+                dashboard.files_discovered += 1
+                if path.lower().endswith(convert.VIDEO_EXT):
+                    dashboard.videos_discovered += 1
+                else:
+                    dashboard.images_discovered += 1
+        dashboard.refresh()
+        convert_queue.put((kind, path))
+
     def _copy_worker():
         try:
             for idx, (kind, names) in enumerate(units, start=1):
                 staged_paths = []
+                unit_bytes = 0
                 for name in names:
                     src_item = os.path.join(source_dir, name)
                     stg_item = os.path.join(staging_dir, name)
@@ -1056,6 +1188,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         shutil.copytree(src_item, stg_item)
                     else:
                         shutil.copy2(src_item, stg_item)
+                    unit_bytes += _entry_size_bytes(stg_item)
                     staged_paths.append((name, stg_item))
 
                 ready_paths = []
@@ -1069,7 +1202,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         shutil.move(stg_item, dst_item)
                     ready_paths.append(dst_item)
 
-                print(f"[copy] {idx}/{total_units}: siap", flush=True)
+                with dashboard._lock:
+                    dashboard.copy_done += 1
+                    dashboard.copy_bytes += unit_bytes
+                dashboard.refresh(
+                    text_line=f"[copy] {idx}/{total_units}: siap ({_format_size(unit_bytes)})"
+                )
                 extract_queue.put((idx, kind, ready_paths))
         except Exception as error:
             copy_errors.append(error)
@@ -1112,8 +1250,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 target_dir = os.path.join(work_dir, base_name)
                                 _merge_move_dir(extracted_src, target_dir)
                                 shutil.rmtree(job_dir, ignore_errors=True)
-                                print(f"[extract] {idx}/{total_units}: selesai", flush=True)
-                                convert_queue.put(("dir", target_dir))
+                                with dashboard._lock:
+                                    dashboard.extract_done += 1
+                                dashboard.refresh(
+                                    text_line=f"[extract] {idx}/{total_units}: selesai"
+                                )
+                                _enqueue_convert("dir", target_dir)
                                 continue
 
                         # Fallback: kembalikan file ke work_dir jika gagal extract
@@ -1121,7 +1263,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             if os.path.exists(mp):
                                 shutil.move(mp, os.path.join(work_dir, os.path.basename(mp)))
                         shutil.rmtree(job_dir, ignore_errors=True)
-                        print(f"[extract] {idx}/{total_units}: dilewati", flush=True)
+                        with dashboard._lock:
+                            dashboard.extract_done += 1
+                        dashboard.refresh(
+                            text_line=f"[extract] {idx}/{total_units}: dilewati"
+                        )
                     elif kind == "dir":
                         dir_path = ready_paths[0]
                         for root, _, files in os.walk(dir_path):
@@ -1135,10 +1281,16 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                             interactive=False,
                                             quiet=quiet,
                                         )
-                        convert_queue.put(("dir", dir_path))
+                        with dashboard._lock:
+                            dashboard.extract_done += 1
+                        dashboard.refresh()
+                        _enqueue_convert("dir", dir_path)
                     else:
+                        with dashboard._lock:
+                            dashboard.extract_done += 1
+                        dashboard.refresh()
                         for p in ready_paths:
-                            convert_queue.put(("file", p))
+                            _enqueue_convert("file", p)
                 except Exception as error:
                     extract_errors.append(error)
         finally:
@@ -1152,26 +1304,25 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
     grand_before = 0
     grand_after = 0
-    done_count = 0
-    skipped_count = 0
-    failed_count = 0
 
     def _on_progress(event):
-        nonlocal done_count, skipped_count, failed_count
         if event.stage not in ("video", "image"):
             return
         if event.status not in TERMINAL_STATUSES:
             return
-        if event.status == "completed":
-            done_count += 1
-        elif event.status == "skipped":
-            skipped_count += 1
-        elif event.status == "failed":
-            failed_count += 1
-        total_seen = done_count + skipped_count + failed_count
-        print(
-            f"proses {total_seen} skipped:{skipped_count} done:{done_count}",
-            flush=True,
+        with dashboard._lock:
+            if event.status == "completed":
+                dashboard.done += 1
+            elif event.status == "skipped":
+                dashboard.skipped += 1
+            elif event.status == "failed":
+                dashboard.failed += 1
+            processed = dashboard.done + dashboard.skipped + dashboard.failed
+            total_files = dashboard.files_discovered
+            skipped = dashboard.skipped
+            done = dashboard.done
+        dashboard.refresh(
+            text_line=f"proses {processed}/{total_files} skipped:{skipped} done:{done}"
         )
 
     while True:
@@ -1180,7 +1331,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             break
         kind, target_path = task
         if kind == "dir":
-            grand_before += _folder_total_bytes(target_path)
+            item_before = _folder_total_bytes(target_path)
+            grand_before += item_before
+            with dashboard._lock:
+                dashboard.before_bytes = grand_before
+            dashboard.refresh()
             with open(os.devnull, "w", encoding="utf-8") as devnull:
                 ctx_out = redirect_stdout(devnull) if quiet else redirect_stdout(sys.stdout)
                 ctx_err = redirect_stderr(devnull) if quiet else redirect_stderr(sys.stderr)
@@ -1198,9 +1353,18 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         image_compressor(target_path, progress_callback=_on_progress)
                     except Exception as error:
                         print(f"Error gambar: {error}", file=sys.__stdout__, flush=True)
-            grand_after += _folder_total_bytes(target_path)
+            item_after = _folder_total_bytes(target_path)
+            grand_after += item_after
+            with dashboard._lock:
+                dashboard.folders_done += 1
+                dashboard.after_bytes = grand_after
+            dashboard.refresh(force=True)
         else:
-            grand_before += _entry_size_bytes(target_path)
+            item_before = _entry_size_bytes(target_path)
+            grand_before += item_before
+            with dashboard._lock:
+                dashboard.before_bytes = grand_before
+            dashboard.refresh()
             lower = target_path.lower()
             if lower.endswith(convert.VIDEO_EXT) and "recode" not in os.path.basename(lower):
                 base_name, _ = os.path.splitext(target_path)
@@ -1221,6 +1385,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     grand_after += _entry_size_bytes(target_path)
             else:
                 grand_after += _entry_size_bytes(target_path)
+            with dashboard._lock:
+                dashboard.after_bytes = grand_after
+            dashboard.refresh(force=True)
 
     copy_thread.join()
     extract_thread.join()
@@ -1232,14 +1399,19 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
     if grand_before > 0:
         saved_pct = (grand_before - grand_after) / grand_before * 100
-        print(
-            f"Total penghematan: {_format_size(grand_before)} -> "
-            f"{_format_size(grand_after)} (hemat {saved_pct:.1f}%)",
-            flush=True,
+        dashboard.refresh(
+            force=True,
+            text_line=(
+                f"Total penghematan: {_format_size(grand_before)} -> "
+                f"{_format_size(grand_after)} (hemat {saved_pct:.1f}%)"
+            ),
         )
 
     ok = True
     if backup:
+        with dashboard._lock:
+            dashboard.phase = "Grouping, 7z & Backup Drive"
+        dashboard.refresh(force=True)
         ok = archive_and_backup_path(
             work_dir, backup_root=backup_root, max_bytes=max_bytes, quiet=quiet
         )
@@ -1257,6 +1429,10 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     else:
                         os.remove(item_path)
                 print("Isi folder sumber telah dibersihkan setelah backup terverifikasi.", flush=True)
+
+    with dashboard._lock:
+        dashboard.phase = "Selesai" if ok else "Selesai dengan catatan"
+    dashboard.refresh(force=True)
 
     if shutdown:
         shutdown_colab_runtime()

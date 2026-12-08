@@ -554,6 +554,55 @@ class JalanTests(unittest.TestCase):
             self.assertEqual(list(source_dir.iterdir()), [])
             self.assertTrue((backup_root / "colab" / "group 1.7z.001").is_file())
 
+    def test_colab_live_display_renders_html_metrics_without_filenames(self):
+        import sys
+        import types
+
+        rendered = []
+
+        class FakeHandle:
+            def update(self, obj):
+                rendered.append(obj.data)
+
+        class FakeHTML:
+            def __init__(self, data):
+                self.data = data
+
+        def fake_display(obj, display_id=False):
+            rendered.append(obj.data)
+            return FakeHandle()
+
+        ipython_mod = types.SimpleNamespace(get_ipython=lambda: object())
+        display_mod = types.SimpleNamespace(HTML=FakeHTML, display=fake_display)
+
+        with patch.dict(
+            sys.modules,
+            {"IPython": ipython_mod, "IPython.display": display_mod},
+        ):
+            dash = jalan.ColabLiveDisplay(total_units=4)
+            dash.copy_done = 2
+            dash.copy_bytes = 512 * 1024 * 1024
+            dash.extract_done = 1
+            dash.folders_discovered = 2
+            dash.folders_done = 1
+            dash.files_discovered = 10
+            dash.videos_discovered = 4
+            dash.images_discovered = 6
+            dash.done = 5
+            dash.skipped = 2
+            dash.before_bytes = 1024 * 1024 * 1024
+            dash.after_bytes = 512 * 1024 * 1024
+            dash.refresh(force=True)
+
+        self.assertTrue(dash.is_html)
+        latest = rendered[-1]
+        self.assertIn("2/4 item", latest)
+        self.assertIn("1/4 item", latest)
+        self.assertIn("7/10 file (folder 1/2)", latest)
+        self.assertIn("4 video, 6 gambar", latest)
+        self.assertIn("done 5 · skip 2 · fail 0", latest)
+        self.assertIn("1.00 GB &rarr; 512.00 MB (50.0%)", latest)
+
 
 if __name__ == "__main__":
     unittest.main()
