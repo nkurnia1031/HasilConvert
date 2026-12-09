@@ -603,6 +603,28 @@ class JalanTests(unittest.TestCase):
         self.assertIn("done 5 · skip 2 · fail 0", latest)
         self.assertIn("1.00 GB &rarr; 512.00 MB (50.0%)", latest)
 
+    def test_main_disables_backup_on_non_colab_vm_and_enables_on_colab(self):
+        import sys
+
+        recorded = []
+
+        def fake_process_file(file_path, **kwargs):
+            recorded.append(kwargs.get("backup"))
+
+        with patch.object(jalan, "_ensure_dependencies"), patch.object(
+            jalan, "process_file", side_effect=fake_process_file
+        ):
+            with patch.dict(os.environ, {}, clear=True), patch.object(
+                sys, "argv", ["jalan.py"]
+            ):
+                jalan.main()
+            with patch.dict(os.environ, {"COLAB_RELEASE_TAG": "1"}, clear=True), patch.object(
+                sys, "argv", ["jalan.py"]
+            ):
+                jalan.main()
+
+        self.assertEqual(recorded, [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

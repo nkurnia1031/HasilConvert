@@ -1538,7 +1538,12 @@ def main():
         return
 
     _ensure_dependencies()
-    backup = "--no-backup" not in sys.argv
+    if "--backup" in sys.argv:
+        backup = True
+    elif "--no-backup" in sys.argv:
+        backup = False
+    else:
+        backup = is_colab()
     shutdown = "--shutdown" in sys.argv
 
     if "--pipeline" in sys.argv:
