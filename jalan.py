@@ -1,4 +1,5 @@
 import importlib
+import json
 import os
 import queue
 import re
@@ -699,6 +700,96 @@ def _folder_total_bytes(folder_path):
 
 MAX_GROUP_BYTES = 2000 * 1024 * 1024  # 2000 MiB (~1.95 GiB)
 DRIVE_BACKUP_DIR = "/content/drive/MyDrive/backup/colab/hasil"
+RCLONE_COMMON_FLAGS = ["--transfers", "4", "--checkers", "4", "--tpslimit", "4"]
+_RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]+:")
+
+
+def _is_rclone_remote(path):
+    if not path:
+        return False
+    return bool(_RCLONE_REMOTE_RE.match(str(path).strip()))
+
+
+def _rclone_remote_name(path):
+    return str(path).strip().split(":", 1)[0]
+
+
+def _rclone_join(remote_dir, name):
+    cleaned = str(remote_dir).strip()
+    if cleaned.endswith(":"):
+        return f"{cleaned}{name}"
+    return f"{cleaned.rstrip('/')}/{name}"
+
+
+def _ensure_rclone():
+    if shutil.which("rclone"):
+        return True
+    if shutil.which("apt-get"):
+        print("Dependensi belum terpasang (rclone). Menjalankan instalasi (rclone)...", flush=True)
+        subprocess.run(_with_sudo(["apt-get", "update"]))
+        return subprocess.run(_with_sudo(["apt-get", "install", "-y", "rclone"])).returncode == 0
+    print("rclone tidak ditemukan. Pasang rclone terlebih dahulu.", flush=True)
+    return False
+
+
+def _rclone_list_entries(remote_dir):
+    cmd = ["rclone", "lsjson", "--no-mimetype", "--no-modtime", remote_dir]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        err = (result.stderr or "").strip()
+        raise RuntimeError(
+            f"rclone lsjson gagal untuk {remote_dir}: {err or f'exit {result.returncode}'}"
+        )
+    data = json.loads(result.stdout or "[]")
+    return data if isinstance(data, list) else []
+
+
+def _rclone_total_bytes(remote_dir):
+    cmd = ["rclone", "size", "--json", remote_dir]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        return 0
+    try:
+        data = json.loads(result.stdout or "{}")
+        return int(data.get("bytes", 0))
+    except (ValueError, TypeError):
+        return 0
+
+
+def _rclone_copy_to_local(remote_dir, name, is_dir, local_dest):
+    remote_src = _rclone_join(remote_dir, name)
+    if is_dir:
+        os.makedirs(local_dest, exist_ok=True)
+        cmd = ["rclone", "copy", remote_src, local_dest, *RCLONE_COMMON_FLAGS]
+    else:
+        os.makedirs(os.path.dirname(local_dest), exist_ok=True)
+        cmd = ["rclone", "copyto", remote_src, local_dest, *RCLONE_COMMON_FLAGS]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        err = (result.stderr or "").strip()
+        raise RuntimeError(
+            f"rclone gagal menyalin {remote_src}: {err or f'exit {result.returncode}'}"
+        )
+
+
+def _rclone_cleanup_remote_dir(remote_dir):
+    del_res = subprocess.run(
+        ["rclone", "delete", remote_dir, *RCLONE_COMMON_FLAGS],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if del_res.returncode != 0:
+        err = (del_res.stderr or "").strip()
+        print(f"Peringatan gagal membersihkan file di {remote_dir}: {err}", flush=True)
+        return False
+    subprocess.run(
+        ["rclone", "rmdirs", remote_dir, "--leave-root"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return True
 
 
 def _entry_size_bytes(entry_path):
@@ -822,6 +913,30 @@ def move_to_drive_backup(root_path, backup_root=DRIVE_BACKUP_DIR):
     abs_root = os.path.abspath(root_path)
     if not os.path.isdir(abs_root):
         return False
+
+    if _is_rclone_remote(backup_root):
+        if not _ensure_rclone():
+            return False
+        dest_remote = _rclone_join(backup_root, os.path.basename(abs_root))
+        cmd = [
+            "rclone",
+            "copy",
+            abs_root,
+            dest_remote,
+            "--exclude",
+            ".pass",
+            *RCLONE_COMMON_FLAGS,
+        ]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if result.returncode != 0:
+            err = (result.stderr or "").strip()
+            print(
+                f"Gagal upload backup via rclone ke {dest_remote}: {err or f'exit {result.returncode}'}",
+                flush=True,
+            )
+            return False
+        shutil.rmtree(abs_root, ignore_errors=True)
+        return True
 
     if backup_root.startswith("/content/drive/MyDrive") and not os.path.isdir("/content/drive/MyDrive"):
         print("Google Drive belum ter-mount (/content/drive/MyDrive tidak ditemukan); pemindahan dilewati.", flush=True)
@@ -974,6 +1089,23 @@ def _archive_group_key(filename):
 
 
 def _group_source_entries(source_dir):
+    if _is_rclone_remote(source_dir):
+        entries = _rclone_list_entries(source_dir)
+        units = []
+        grouped_files = {}
+        for entry in sorted(entries, key=lambda item: item.get("Name", "")):
+            name = entry.get("Name", "")
+            if not name or name.startswith("."):
+                continue
+            if entry.get("IsDir"):
+                units.append(("dir", [name]))
+            else:
+                kind, key = _archive_group_key(name)
+                grouped_files.setdefault((kind, key), []).append(name)
+        for (kind, _), names in grouped_files.items():
+            units.append((kind, sorted(names)))
+        return units
+
     if not os.path.isdir(source_dir):
         return []
     units = []
@@ -1153,7 +1285,13 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                        cleanup_source=True, shutdown=False, quiet=None,
                        video_converter=None, image_compressor=None,
                        extractor=None):
-    source_dir = os.path.abspath(source_dir)
+    source_is_remote = _is_rclone_remote(source_dir)
+    backup_is_remote = _is_rclone_remote(backup_root)
+    if source_is_remote or (backup and backup_is_remote):
+        if not _ensure_rclone():
+            return False
+
+    source_dir = source_dir.strip() if source_is_remote else os.path.abspath(source_dir)
     work_dir = os.path.abspath(work_dir)
     if quiet is None:
         quiet = is_colab()
@@ -1161,7 +1299,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     image_compressor = image_compressor or img_compress.compress_images
     extractor = extractor or extract.extract_archive
 
-    if not os.path.isdir(source_dir):
+    if not source_is_remote and not os.path.isdir(source_dir):
         print(f"Folder sumber tidak ditemukan: {source_dir}", flush=True)
         return False
 
@@ -1172,9 +1310,17 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     os.makedirs(extracting_dir, exist_ok=True)
 
     password = _read_path_password(work_dir)
-    units = _group_source_entries(source_dir)
+    try:
+        units = _group_source_entries(source_dir)
+    except Exception as error:
+        print(f"Gagal membaca folder sumber {source_dir}: {error}", flush=True)
+        return False
     total_units = len(units)
-    total_copy_bytes = _folder_total_bytes(source_dir)
+    total_copy_bytes = (
+        _rclone_total_bytes(source_dir)
+        if source_is_remote
+        else _folder_total_bytes(source_dir)
+    )
     dashboard = ColabLiveDisplay(
         total_units=total_units,
         total_copy_bytes=total_copy_bytes,
@@ -1232,14 +1378,19 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 staged_paths = []
                 unit_bytes = 0
                 for name in names:
-                    src_item = os.path.join(source_dir, name)
                     stg_item = os.path.join(staging_dir, name)
-                    if os.path.isdir(src_item):
-                        if os.path.exists(stg_item):
+                    if source_is_remote:
+                        if kind == "dir" and os.path.exists(stg_item):
                             shutil.rmtree(stg_item)
-                        shutil.copytree(src_item, stg_item)
+                        _rclone_copy_to_local(source_dir, name, kind == "dir", stg_item)
                     else:
-                        shutil.copy2(src_item, stg_item)
+                        src_item = os.path.join(source_dir, name)
+                        if os.path.isdir(src_item):
+                            if os.path.exists(stg_item):
+                                shutil.rmtree(stg_item)
+                            shutil.copytree(src_item, stg_item)
+                        else:
+                            shutil.copy2(src_item, stg_item)
                     unit_bytes += _entry_size_bytes(stg_item)
                     staged_paths.append((name, stg_item))
 
@@ -1494,19 +1645,35 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             work_dir, backup_root=backup_root, max_bytes=max_bytes, quiet=quiet
         )
         if ok and cleanup_source and not copy_errors:
-            dest_dir = os.path.join(backup_root, os.path.basename(work_dir))
-            has_archives = any(
-                ".7z" in name.lower()
-                for name in os.listdir(dest_dir)
-            ) if os.path.isdir(dest_dir) else False
+            if backup_is_remote:
+                dest_remote = _rclone_join(backup_root, os.path.basename(work_dir))
+                try:
+                    dest_entries = _rclone_list_entries(dest_remote)
+                except Exception:
+                    dest_entries = []
+                has_archives = any(
+                    ".7z" in entry.get("Name", "").lower()
+                    for entry in dest_entries
+                    if not entry.get("IsDir")
+                )
+            else:
+                dest_dir = os.path.join(backup_root, os.path.basename(work_dir))
+                has_archives = any(
+                    ".7z" in name.lower()
+                    for name in os.listdir(dest_dir)
+                ) if os.path.isdir(dest_dir) else False
             if has_archives:
-                for item in os.listdir(source_dir):
-                    item_path = os.path.join(source_dir, item)
-                    if os.path.isdir(item_path):
-                        shutil.rmtree(item_path)
-                    else:
-                        os.remove(item_path)
-                print("Isi folder sumber telah dibersihkan setelah backup terverifikasi.", flush=True)
+                if source_is_remote:
+                    if _rclone_cleanup_remote_dir(source_dir):
+                        print("Isi folder sumber telah dibersihkan setelah backup terverifikasi.", flush=True)
+                else:
+                    for item in os.listdir(source_dir):
+                        item_path = os.path.join(source_dir, item)
+                        if os.path.isdir(item_path):
+                            shutil.rmtree(item_path)
+                        else:
+                            os.remove(item_path)
+                    print("Isi folder sumber telah dibersihkan setelah backup terverifikasi.", flush=True)
 
     with dashboard._lock:
         dashboard.phase = "Selesai" if ok else "Selesai dengan catatan"
@@ -1515,6 +1682,14 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     if shutdown:
         shutdown_colab_runtime()
     return ok
+
+
+def _parse_flag_value(argv, flag):
+    if flag in argv:
+        idx = argv.index(flag)
+        if idx + 1 < len(argv):
+            return argv[idx + 1]
+    return None
 
 
 def main():
@@ -1545,27 +1720,45 @@ def main():
     else:
         backup = is_colab()
     shutdown = "--shutdown" in sys.argv
+    explicit_backup_dir = _parse_flag_value(sys.argv, "--backup-dir")
 
     if "--pipeline" in sys.argv:
         idx = sys.argv.index("--pipeline")
-        positional = [
-            arg for arg in sys.argv[idx + 1:] if not arg.startswith("-")
-        ]
+        positional = []
+        skip_next = False
+        for arg in sys.argv[idx + 1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == "--backup-dir":
+                skip_next = True
+                continue
+            if arg.startswith("-"):
+                continue
+            positional.append(arg)
         source_dir = positional[0] if len(positional) >= 1 else "/content/drive/MyDrive/backup/colab_belum"
         work_dir = positional[1] if len(positional) >= 2 else "/content/colab"
+        if explicit_backup_dir:
+            backup_root = explicit_backup_dir
+        elif _is_rclone_remote(source_dir):
+            backup_root = f"{_rclone_remote_name(source_dir)}:backup/colab/hasil"
+        else:
+            backup_root = DRIVE_BACKUP_DIR
         run_colab_pipeline(
             source_dir,
             work_dir,
+            backup_root=backup_root,
             backup=backup,
             cleanup_source=("--keep-source" not in sys.argv),
             shutdown=shutdown,
         )
         return
 
+    backup_root = explicit_backup_dir or DRIVE_BACKUP_DIR
     plain = is_colab() or "--plain" in sys.argv
     if plain:
         try:
-            process_file("list.txt", plain=True, backup=backup)
+            process_file("list.txt", plain=True, backup=backup, backup_root=backup_root)
         except Exception as error:
             print(f"Error: {error}")
         if shutdown:
@@ -1574,7 +1767,7 @@ def main():
 
     console = Console()
     try:
-        process_file("list.txt", console=console, plain=False, backup=backup)
+        process_file("list.txt", console=console, plain=False, backup=backup, backup_root=backup_root)
     except Exception as error:
         console.print(
             Panel(
