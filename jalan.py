@@ -698,7 +698,8 @@ def _folder_total_bytes(folder_path):
 
 
 MAX_GROUP_BYTES = 2000 * 1024 * 1024  # 2000 MiB (~1.95 GiB)
-DRIVE_BACKUP_DIR = "/content/drive/MyDrive/backup/colab/hasil"
+DRIVE_BACKUP_DIR = "/content/drive/MyDrive/backup/colab"
+COLAB_PASS_FILE = "/content/colab_belum/.pass"
 
 
 def _entry_size_bytes(entry_path):
@@ -710,18 +711,48 @@ def _entry_size_bytes(entry_path):
     return _folder_total_bytes(entry_path)
 
 
-def _read_path_password(root_path):
+def _read_pass_file(pass_file):
+    if not pass_file or not os.path.isfile(pass_file):
+        return None
+    try:
+        with open(pass_file, "r", encoding="utf-8") as file:
+            for line in file:
+                password = line.strip()
+                if password:
+                    return password
+    except OSError:
+        pass
+    return None
+
+
+def _read_path_password(root_path, extra_dirs=()):
     abs_root = os.path.abspath(root_path)
-    pass_file = os.path.join(abs_root, ".pass")
-    if os.path.isfile(pass_file):
-        try:
-            with open(pass_file, "r", encoding="utf-8") as file:
-                for line in file:
-                    password = line.strip()
-                    if password:
-                        return password
-        except OSError:
-            pass
+    candidates = [os.path.join(abs_root, ".pass")]
+    for directory in extra_dirs or ():
+        if directory:
+            candidates.append(os.path.join(os.path.abspath(directory), ".pass"))
+
+    parent = os.path.dirname(abs_root)
+    while parent and parent != abs_root:
+        candidates.append(os.path.join(parent, ".pass"))
+        next_parent = os.path.dirname(parent)
+        if next_parent == parent:
+            break
+        parent = next_parent
+
+    candidates.append(COLAB_PASS_FILE)
+    candidates.append(os.path.join(_SCRIPT_DIR, ".pass"))
+
+    seen = set()
+    for candidate in candidates:
+        norm = os.path.normcase(os.path.abspath(candidate))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        password = _read_pass_file(candidate)
+        if password:
+            return password
+
     return os.path.basename(abs_root)
 
 
@@ -775,7 +806,7 @@ def group_items_by_size(root_path, max_bytes=MAX_GROUP_BYTES):
     return group_names
 
 
-def compress_groups_with_7z(root_path, group_names=None, quiet=False):
+def compress_groups_with_7z(root_path, group_names=None, quiet=False, password=None):
     abs_root = os.path.abspath(root_path)
     if group_names is None:
         group_names = [
@@ -786,7 +817,7 @@ def compress_groups_with_7z(root_path, group_names=None, quiet=False):
     if not group_names:
         return True
 
-    password = _read_path_password(abs_root)
+    resolved_password = (password.strip() if password else None) or _read_path_password(abs_root)
     all_ok = True
     for group_name in group_names:
         output_file = f"{group_name}.7z"
@@ -797,7 +828,7 @@ def compress_groups_with_7z(root_path, group_names=None, quiet=False):
             "-v2000m",
             "-mx=0",
             "-mhe=on",
-            f"-p{password}",
+            f"-p{resolved_password}",
             "-sdel",
         ]
         kwargs = {}
@@ -827,6 +858,13 @@ def move_to_drive_backup(root_path, backup_root=DRIVE_BACKUP_DIR):
         print("Google Drive belum ter-mount (/content/drive/MyDrive tidak ditemukan); pemindahan dilewati.", flush=True)
         return False
 
+    pass_file = os.path.join(abs_root, ".pass")
+    if os.path.isfile(pass_file):
+        try:
+            os.remove(pass_file)
+        except OSError:
+            pass
+
     os.makedirs(backup_root, exist_ok=True)
     dest_dir = os.path.join(backup_root, os.path.basename(abs_root))
     if not os.path.exists(dest_dir):
@@ -846,17 +884,23 @@ def move_to_drive_backup(root_path, backup_root=DRIVE_BACKUP_DIR):
 
 
 def archive_and_backup_path(root_path, backup_root=DRIVE_BACKUP_DIR,
-                            max_bytes=MAX_GROUP_BYTES, quiet=False):
+                            max_bytes=MAX_GROUP_BYTES, quiet=False, password=None):
+    resolved_password = (password.strip() if password else None) or _read_path_password(root_path)
     group_names = group_items_by_size(root_path, max_bytes=max_bytes)
     if group_names:
-        ok = compress_groups_with_7z(root_path, group_names=group_names, quiet=quiet)
+        ok = compress_groups_with_7z(
+            root_path,
+            group_names=group_names,
+            quiet=quiet,
+            password=resolved_password,
+        )
         if not ok:
             return False
     return move_to_drive_backup(root_path, backup_root=backup_root)
 
 
 def process_file(file_path, console=None, video_converter=None, image_compressor=None,
-                 plain=None, backup=False, backup_root=DRIVE_BACKUP_DIR):
+                 plain=None, backup=False, backup_root=DRIVE_BACKUP_DIR, password=None):
     if plain is None:
         plain = is_colab() and console is None
     video_converter = video_converter or convert.convert_all_ts_files
@@ -930,7 +974,13 @@ def process_file(file_path, console=None, video_converter=None, image_compressor
         grand_after += _folder_total_bytes(path)
 
         if backup:
-            archive_and_backup_path(path, backup_root=backup_root, quiet=plain)
+            folder_password = (password.strip() if password else None) or _read_path_password(path)
+            archive_and_backup_path(
+                path,
+                backup_root=backup_root,
+                quiet=plain,
+                password=folder_password,
+            )
 
     if grand_before > 0:
         saved_pct = (grand_before - grand_after) / grand_before * 100
@@ -1152,7 +1202,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                        max_bytes=MAX_GROUP_BYTES, backup=True,
                        cleanup_source=True, shutdown=False, quiet=None,
                        video_converter=None, image_compressor=None,
-                       extractor=None):
+                       extractor=None, password=None):
     source_dir = os.path.abspath(source_dir)
     work_dir = os.path.abspath(work_dir)
     if quiet is None:
@@ -1171,7 +1221,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     os.makedirs(staging_dir, exist_ok=True)
     os.makedirs(extracting_dir, exist_ok=True)
 
-    password = _read_path_password(work_dir)
+    work_pass_file = os.path.join(work_dir, ".pass")
+    had_work_pass = os.path.isfile(work_pass_file)
+    password = (password.strip() if password else None) or _read_path_password(
+        work_dir, extra_dirs=(source_dir,)
+    )
     units = _group_source_entries(source_dir)
     total_units = len(units)
     total_copy_bytes = _folder_total_bytes(source_dir)
@@ -1490,15 +1544,66 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         with dashboard._lock:
             dashboard.phase = "Grouping, 7z & Backup Drive"
         dashboard.refresh(force=True)
-        ok = archive_and_backup_path(
-            work_dir, backup_root=backup_root, max_bytes=max_bytes, quiet=quiet
-        )
+
+        backup_targets = []
+        subdirs = [
+            os.path.join(work_dir, name)
+            for name in sorted(os.listdir(work_dir))
+            if not name.startswith(".") and os.path.isdir(os.path.join(work_dir, name))
+        ]
+        for subdir_path in subdirs:
+            backup_targets.append(os.path.join(backup_root, os.path.basename(subdir_path)))
+            if not archive_and_backup_path(
+                subdir_path,
+                backup_root=backup_root,
+                max_bytes=max_bytes,
+                quiet=quiet,
+                password=password,
+            ):
+                ok = False
+
+        loose_groups = group_items_by_size(work_dir, max_bytes=max_bytes)
+        if loose_groups:
+            if not compress_groups_with_7z(
+                work_dir,
+                group_names=loose_groups,
+                quiet=quiet,
+                password=password,
+            ):
+                ok = False
+            else:
+                if backup_root.startswith("/content/drive/MyDrive") and not os.path.isdir("/content/drive/MyDrive"):
+                    print("Google Drive belum ter-mount (/content/drive/MyDrive tidak ditemukan); pemindahan dilewati.", flush=True)
+                    ok = False
+                else:
+                    os.makedirs(backup_root, exist_ok=True)
+                    for name in sorted(os.listdir(work_dir)):
+                        if name.startswith("."):
+                            continue
+                        src_item = os.path.join(work_dir, name)
+                        if os.path.isfile(src_item):
+                            dst_item = os.path.join(backup_root, name)
+                            if os.path.exists(dst_item):
+                                os.remove(dst_item)
+                            shutil.move(src_item, dst_item)
+                            backup_targets.append(dst_item)
+
+        if had_work_pass and password:
+            os.makedirs(work_dir, exist_ok=True)
+            with open(work_pass_file, "w", encoding="utf-8") as file:
+                file.write(f"{password}\n")
+
         if ok and cleanup_source and not copy_errors:
-            dest_dir = os.path.join(backup_root, os.path.basename(work_dir))
-            has_archives = any(
-                ".7z" in name.lower()
-                for name in os.listdir(dest_dir)
-            ) if os.path.isdir(dest_dir) else False
+            has_archives = False
+            for target in backup_targets:
+                if os.path.isfile(target) and ".7z" in os.path.basename(target).lower():
+                    has_archives = True
+                    break
+                if os.path.isdir(target) and any(
+                    ".7z" in name.lower() for name in os.listdir(target)
+                ):
+                    has_archives = True
+                    break
             if has_archives:
                 for item in os.listdir(source_dir):
                     item_path = os.path.join(source_dir, item)
@@ -1552,7 +1657,7 @@ def main():
             arg for arg in sys.argv[idx + 1:] if not arg.startswith("-")
         ]
         source_dir = positional[0] if len(positional) >= 1 else "/content/drive/MyDrive/backup/colab_belum"
-        work_dir = positional[1] if len(positional) >= 2 else "/content/colab"
+        work_dir = positional[1] if len(positional) >= 2 else "/content/colab_belum"
         run_colab_pipeline(
             source_dir,
             work_dir,

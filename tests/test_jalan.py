@@ -552,7 +552,7 @@ class JalanTests(unittest.TestCase):
                 ],
             )
             self.assertEqual(list(source_dir.iterdir()), [])
-            self.assertTrue((backup_root / "colab" / "group 1.7z.001").is_file())
+            self.assertTrue((backup_root / "pack" / "group 1.7z.001").is_file())
 
     def test_colab_live_display_renders_html_metrics_without_filenames(self):
         import sys
@@ -624,6 +624,205 @@ class JalanTests(unittest.TestCase):
                 jalan.main()
 
         self.assertEqual(recorded, [False, True])
+
+    def test_compress_groups_and_archive_use_parent_or_colab_pass_file(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            parent_dir = root / "parent"
+            album_dir = parent_dir / "AlbumB"
+            group_dir = album_dir / "group 1"
+            group_dir.mkdir(parents=True)
+            (parent_dir / ".pass").write_text("\n  parent_secret  \n", encoding="utf-8")
+            (group_dir / "video.mp4").write_bytes(b"data")
+
+            calls = []
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                calls.append(cmd)
+                if len(cmd) >= 4 and cmd[0] == "7z":
+                    out_name = f"{cmd[2]}.001"
+                    Path(cwd, out_name).write_bytes(b"7zdata")
+                    target = Path(cwd, cmd[3])
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(jalan.subprocess, "run", side_effect=fake_7z):
+                ok_parent = jalan.compress_groups_with_7z(str(album_dir), ["group 1"])
+
+            self.assertTrue(ok_parent)
+            self.assertIn("-pparent_secret", calls[0])
+
+            colab_pass_file = root / "colab_dir" / ".pass"
+            colab_pass_file.parent.mkdir(parents=True)
+            colab_pass_file.write_text("colab_input_pass\n", encoding="utf-8")
+
+            isolated_album = root / "isolated" / "AlbumC"
+            part_dir = isolated_album / "part1"
+            part_dir.mkdir(parents=True)
+            (part_dir / "clip.mp4").write_bytes(b"clip")
+            backup_root = root / "drive_out"
+
+            calls.clear()
+            with patch.object(jalan, "COLAB_PASS_FILE", str(colab_pass_file)), patch.object(
+                jalan.subprocess, "run", side_effect=fake_7z
+            ):
+                ok_colab = jalan.archive_and_backup_path(
+                    str(isolated_album),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    quiet=True,
+                )
+
+            self.assertTrue(ok_colab)
+            self.assertIn("-pcolab_input_pass", calls[0])
+            self.assertTrue((backup_root / "AlbumC" / "group 1.7z.001").is_file())
+            self.assertFalse((backup_root / "AlbumC" / ".pass").exists())
+
+    def test_process_file_backup_uses_colab_pass_file(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            colab_pass_file = root / "colab_dir" / ".pass"
+            colab_pass_file.parent.mkdir(parents=True)
+            colab_pass_file.write_text("pass_dari_colab\n", encoding="utf-8")
+
+            album_dir = root / "AlbumD"
+            album_dir.mkdir()
+            video_file = album_dir / "clip.mp4"
+            video_file.write_bytes(b"video")
+
+            list_file = root / "list.txt"
+            list_file.write_text(f"{album_dir}\n", encoding="utf-8")
+            backup_root = root / "drive_backup"
+
+            sevenz_calls = []
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                sevenz_calls.append(cmd)
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                progress_callback(ProgressEvent(str(video_file), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            with patch.object(jalan, "COLAB_PASS_FILE", str(colab_pass_file)), patch.object(
+                jalan.subprocess, "run", side_effect=fake_7z
+            ), redirect_stdout(io.StringIO()):
+                jalan.process_file(
+                    str(list_file),
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    plain=True,
+                    backup=True,
+                    backup_root=str(backup_root),
+                )
+
+            self.assertEqual(len(sevenz_calls), 1)
+            self.assertIn("-ppass_dari_colab", sevenz_calls[0])
+            self.assertTrue((backup_root / "AlbumD" / "group 1.7z.001").is_file())
+
+    def test_run_colab_pipeline_uses_pass_for_7z_excludes_pass_from_backup_and_preserves_work_pass(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab"
+            backup_root = root / "drive_hasil"
+            source_dir.mkdir()
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("colab_secret\n", encoding="utf-8")
+
+            pack1 = source_dir / "folder1"
+            pack1.mkdir()
+            (pack1 / "v1.mp4").write_bytes(b"video1")
+
+            sevenz_cmds = []
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                sevenz_cmds.append(cmd)
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in Path(path).glob("*.mp4"):
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            with patch.object(jalan.subprocess, "run", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok1 = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                )
+
+            self.assertTrue(ok1)
+            self.assertEqual(len(sevenz_cmds), 1)
+            self.assertIn("-pcolab_secret", sevenz_cmds[0])
+            self.assertTrue((backup_root / "folder1" / "group 1.7z.001").is_file())
+            self.assertFalse((backup_root / "folder1" / ".pass").exists())
+            self.assertFalse((backup_root / ".pass").exists())
+            self.assertTrue((work_dir / ".pass").is_file())
+            self.assertEqual((work_dir / ".pass").read_text(encoding="utf-8").strip(), "colab_secret")
+
+            # Run kedua pada sesi yang sama dengan beberapa subfolder dan loose file
+            pack2 = source_dir / "Adventures"
+            pack3 = source_dir / "worker-1"
+            pack2.mkdir()
+            pack3.mkdir()
+            (pack2 / "v2.mp4").write_bytes(b"video2")
+            (pack3 / "v3.mp4").write_bytes(b"video3")
+            (source_dir / "loose.txt").write_bytes(b"note")
+            sevenz_cmds.clear()
+
+            with patch.object(jalan.subprocess, "run", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok2 = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                )
+
+            self.assertTrue(ok2)
+            self.assertEqual(len(sevenz_cmds), 3)
+            for cmd in sevenz_cmds:
+                self.assertIn("-pcolab_secret", cmd)
+            self.assertTrue((backup_root / "Adventures" / "group 1.7z.001").is_file())
+            self.assertTrue((backup_root / "worker-1" / "group 1.7z.001").is_file())
+            self.assertTrue((backup_root / "group 1.7z.001").is_file())
+            self.assertFalse((backup_root / ".pass").exists())
+            self.assertTrue((work_dir / ".pass").is_file())
 
 
 if __name__ == "__main__":
