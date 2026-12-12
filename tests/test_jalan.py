@@ -824,6 +824,22 @@ class JalanTests(unittest.TestCase):
             self.assertFalse((backup_root / ".pass").exists())
             self.assertTrue((work_dir / ".pass").is_file())
 
+    def test_colab_live_display_writes_progress_log(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            log_path = Path(temporary_directory) / ".progress.log"
+            dash = jalan.ColabLiveDisplay(total_units=3, log_path=str(log_path))
+            dash.phase = "Copy, Extract & Convert"
+            dash.copy_done = 2
+            dash.files_discovered = 10
+            dash.done = 4
+            dash.refresh(force=True)
+
+            self.assertTrue(log_path.is_file())
+            content = log_path.read_text(encoding="utf-8")
+            self.assertIn("Copy, Extract & Convert", content)
+            self.assertIn("Copy 2/3", content)
+            self.assertIn("Media 4/10", content)
+
 
 if __name__ == "__main__":
     unittest.main()

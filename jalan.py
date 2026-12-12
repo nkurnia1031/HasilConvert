@@ -1064,9 +1064,10 @@ def _merge_move_dir(src_dir, dst_dir):
 class ColabLiveDisplay:
     """In-place HTML realtime dashboard for Google Colab (with plain text fallback)."""
 
-    def __init__(self, total_units=0, total_copy_bytes=0):
+    def __init__(self, total_units=0, total_copy_bytes=0, log_path=None):
         self.total_units = total_units
         self.total_copy_bytes = total_copy_bytes
+        self.log_path = log_path
         self.copy_done = 0
         self.copy_bytes = 0
         self.live_staging_bytes = 0
@@ -1087,6 +1088,8 @@ class ColabLiveDisplay:
         self.phase = "Menyiapkan pipeline..."
         self._start_time = time.monotonic()
         self._last_update = 0.0
+        self._last_log_write = 0.0
+        self._last_logged_line = None
         self._lock = threading.Lock()
         self._handle = None
         self._html_cls = None
@@ -1186,9 +1189,45 @@ class ColabLiveDisplay:
             "</div>"
         )
 
+    def _render_text_summary(self):
+        processed = self.done + self.skipped + self.failed
+        current_copy_bytes = self.copy_bytes + self.live_staging_bytes
+        current_after = self.after_bytes + self.live_convert_bytes
+        saved_pct = (
+            (self.before_bytes - current_after) / self.before_bytes * 100
+            if self.before_bytes > 0
+            else 0.0
+        )
+        return (
+            f"[{self._elapsed_str()}] {self.phase} | "
+            f"Copy {self.copy_done}/{self.total_units} ({_format_size(current_copy_bytes)}) | "
+            f"Extract {self.extract_done}/{self.total_units} | "
+            f"Media {processed}/{self.files_discovered} "
+            f"(done:{self.done} skip:{self.skipped} fail:{self.failed} aktif:{len(self.active_files)}) | "
+            f"Ukuran {_format_size(self.before_bytes)} -> {_format_size(current_after)} ({saved_pct:.1f}%)"
+        )
+
+    def _write_log_line(self, now, force=False, text_line=None):
+        if not self.log_path:
+            return
+        line = text_line or self._render_text_summary()
+        if not force and (now - self._last_log_write) < 5.0:
+            return
+        if line == self._last_logged_line and (now - self._last_log_write) < 15.0:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+            with open(self.log_path, "a", encoding="utf-8") as log_file:
+                log_file.write(line + "\n")
+            self._last_log_write = now
+            self._last_logged_line = line
+        except OSError:
+            pass
+
     def refresh(self, force=False, text_line=None):
         with self._lock:
             now = time.monotonic()
+            self._write_log_line(now, force=force, text_line=text_line)
             if self.is_html:
                 if not force and (now - self._last_update) < 0.25:
                     return
@@ -1229,9 +1268,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     units = _group_source_entries(source_dir)
     total_units = len(units)
     total_copy_bytes = _folder_total_bytes(source_dir)
+    progress_log_path = os.path.join(work_dir, ".progress.log")
     dashboard = ColabLiveDisplay(
         total_units=total_units,
         total_copy_bytes=total_copy_bytes,
+        log_path=progress_log_path,
     )
     dashboard.phase = "Copy, Extract & Convert"
     dashboard.refresh(
