@@ -840,6 +840,76 @@ class JalanTests(unittest.TestCase):
             self.assertIn("Copy 2/3", content)
             self.assertIn("Media 4/10", content)
 
+    def test_run_colab_pipeline_streams_upload_per_subfolder_while_next_converts(self):
+        import shutil
+        import subprocess
+        import threading
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            source_dir.mkdir()
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("stream_pass\n", encoding="utf-8")
+
+            first = source_dir / "Adventures"
+            second = source_dir / "worker-1"
+            first.mkdir()
+            second.mkdir()
+            (first / "a.mp4").write_bytes(b"video_a")
+            (second / "b.mp4").write_bytes(b"video_b")
+
+            first_uploaded_during_second_convert = threading.Event()
+            first_7z_done = threading.Event()
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                if Path(cwd).name == "Adventures":
+                    first_7z_done.set()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                folder_name = Path(path).name
+                if folder_name == "worker-1":
+                    # Tunggu folder pertama selesai di-7z & upload selagi folder kedua sedang convert
+                    if first_7z_done.wait(timeout=5.0):
+                        for _ in range(50):
+                            if (backup_root / "Adventures" / "group 1.7z.001").is_file() and not first.exists():
+                                first_uploaded_during_second_convert.set()
+                                break
+                            import time
+                            time.sleep(0.02)
+                for item in Path(path).glob("*.mp4"):
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            with patch.object(jalan.subprocess, "run", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                )
+
+            self.assertTrue(ok)
+            self.assertTrue(first_uploaded_during_second_convert.is_set())
+            self.assertTrue((backup_root / "Adventures" / "group 1.7z.001").is_file())
+            self.assertTrue((backup_root / "worker-1" / "group 1.7z.001").is_file())
+            self.assertEqual(list(source_dir.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

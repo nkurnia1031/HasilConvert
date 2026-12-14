@@ -1077,6 +1077,8 @@ class ColabLiveDisplay:
         self.live_extract_bytes = 0
         self.folders_discovered = 0
         self.folders_done = 0
+        self.upload_done = 0
+        self.upload_active = 0
         self.files_discovered = 0
         self.videos_discovered = 0
         self.images_discovered = 0
@@ -1156,6 +1158,13 @@ class ColabLiveDisplay:
         active_count = len(self.active_files)
         active_label = f" · aktif {active_count}" if active_count else ""
 
+        upload_pct = (
+            min(100.0, self.upload_done / self.folders_discovered * 100)
+            if self.folders_discovered
+            else 0.0
+        )
+        upload_active_label = f" · aktif {self.upload_active}" if self.upload_active else ""
+
         current_after = self.after_bytes + self.live_convert_bytes
         saved_pct = (
             (self.before_bytes - current_after) / self.before_bytes * 100
@@ -1182,6 +1191,10 @@ class ColabLiveDisplay:
             f"<span>Convert &amp; Compress</span><span>{processed}/{self.files_discovered} file "
             f"(folder {self.folders_done}/{self.folders_discovered}{active_label}) · {file_pct:.0f}%</span></div>"
             f"{self._bar(file_pct, '#10b981')}</div>"
+            f"<div><div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
+            f"<span>7z &amp; Upload</span><span>{self.upload_done}/{self.folders_discovered} folder"
+            f"{upload_active_label} · {upload_pct:.0f}%</span></div>"
+            f"{self._bar(upload_pct, '#f59e0b')}</div>"
             "</div>"
             "<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px;"
             "padding-top:10px;border-top:1px solid #2e3444;font-size:12px;'>"
@@ -1207,6 +1220,7 @@ class ColabLiveDisplay:
             f"Extract {self.extract_done}/{self.total_units} | "
             f"Media {processed}/{self.files_discovered} "
             f"(done:{self.done} skip:{self.skipped} fail:{self.failed} aktif:{len(self.active_files)}) | "
+            f"Upload {self.upload_done}/{self.folders_discovered} | "
             f"Ukuran {_format_size(self.before_bytes)} -> {_format_size(current_after)} ({saved_pct:.1f}%)"
         )
 
@@ -1270,8 +1284,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     os.makedirs(work_dir, exist_ok=True)
     staging_dir = os.path.join(work_dir, ".staging")
     extracting_dir = os.path.join(work_dir, ".extracting")
+    uploading_dir = os.path.join(work_dir, ".uploading")
     os.makedirs(staging_dir, exist_ok=True)
     os.makedirs(extracting_dir, exist_ok=True)
+    if backup:
+        os.makedirs(uploading_dir, exist_ok=True)
 
     work_pass_file = os.path.join(work_dir, ".pass")
     had_work_pass = os.path.isfile(work_pass_file)
@@ -1287,7 +1304,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         total_copy_bytes=total_copy_bytes,
         log_path=progress_log_path,
     )
-    dashboard.phase = "Copy, Extract & Convert"
+    dashboard.phase = "Copy, Extract, Convert & Upload" if backup else "Copy, Extract & Convert"
     dashboard.refresh(
         force=True,
         text_line=f"Pipeline dimulai: {total_units} item dari sumber.",
@@ -1295,10 +1312,25 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
     extract_queue = queue.Queue()
     convert_queue = queue.Queue()
+    backup_queue = queue.Queue()
     copy_errors = []
     extract_errors = []
+    backup_errors = []
+    backup_failed = [False]
+    cleaned_source_names = set()
     active_convert_dir = [None]
     stop_ticker = threading.Event()
+
+    def _cleanup_source_names(names):
+        for name in names:
+            if name in cleaned_source_names:
+                continue
+            item_path = os.path.join(source_dir, name)
+            if os.path.isdir(item_path):
+                shutil.rmtree(item_path)
+            elif os.path.exists(item_path):
+                os.remove(item_path)
+            cleaned_source_names.add(name)
 
     def _ticker_worker():
         while not stop_ticker.wait(1.0):
@@ -1316,7 +1348,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     if dashboard.is_html:
         ticker_thread.start()
 
-    def _enqueue_convert(kind, path):
+    def _enqueue_convert(kind, path, source_names=()):
         if kind == "dir":
             vids, imgs, _ = discover_media(path)
             with dashboard._lock:
@@ -1332,7 +1364,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 else:
                     dashboard.images_discovered += 1
         dashboard.refresh()
-        convert_queue.put((kind, path))
+        convert_queue.put((kind, path, tuple(source_names)))
 
     def _copy_worker():
         try:
@@ -1369,7 +1401,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 dashboard.refresh(
                     text_line=f"[copy] {idx}/{total_units}: siap ({_format_size(unit_bytes)})"
                 )
-                extract_queue.put((idx, kind, ready_paths))
+                extract_queue.put((idx, kind, ready_paths, tuple(names)))
         except Exception as error:
             copy_errors.append(error)
         finally:
@@ -1382,7 +1414,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 item = extract_queue.get()
                 if item is None:
                     break
-                idx, kind, ready_paths = item
+                idx, kind, ready_paths, source_names = item
                 try:
                     if kind == "archive":
                         job_dir = os.path.join(extracting_dir, f"job_{idx}")
@@ -1417,7 +1449,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 dashboard.refresh(
                                     text_line=f"[extract] {idx}/{total_units}: selesai"
                                 )
-                                _enqueue_convert("dir", target_dir)
+                                _enqueue_convert("dir", target_dir, source_names=source_names)
                                 continue
 
                         # Fallback: kembalikan file ke work_dir jika gagal extract
@@ -1448,27 +1480,85 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             dashboard.extract_done += 1
                             dashboard.live_extract_bytes = 0
                         dashboard.refresh()
-                        _enqueue_convert("dir", dir_path)
+                        _enqueue_convert("dir", dir_path, source_names=source_names)
                     else:
                         with dashboard._lock:
                             dashboard.extract_done += 1
                             dashboard.live_extract_bytes = 0
                         dashboard.refresh()
                         for p in ready_paths:
-                            _enqueue_convert("file", p)
+                            _enqueue_convert("file", p, source_names=(os.path.basename(p),))
                 except Exception as error:
                     extract_errors.append(error)
         finally:
             shutil.rmtree(extracting_dir, ignore_errors=True)
             convert_queue.put(None)
 
+    def _backup_worker():
+        while True:
+            item = backup_queue.get()
+            if item is None:
+                break
+            upload_path, job_dir, folder_name, src_names = item
+            with dashboard._lock:
+                dashboard.upload_active += 1
+            dashboard.refresh(
+                force=True,
+                text_line=f"[upload] {folder_name}: mulai grouping, 7z & upload",
+            )
+            try:
+                folder_ok = archive_and_backup_path(
+                    upload_path,
+                    backup_root=backup_root,
+                    max_bytes=max_bytes,
+                    quiet=quiet,
+                    password=password,
+                )
+                dest_dir = os.path.join(backup_root, folder_name)
+                if folder_ok:
+                    if cleanup_source and not copy_errors and src_names:
+                        has_archives = (
+                            os.path.isdir(dest_dir)
+                            and any(".7z" in name.lower() for name in os.listdir(dest_dir))
+                        )
+                        if has_archives:
+                            _cleanup_source_names(src_names)
+                    with dashboard._lock:
+                        dashboard.upload_done += 1
+                    dashboard.refresh(
+                        force=True,
+                        text_line=f"[upload] {folder_name}: selesai",
+                    )
+                else:
+                    backup_failed[0] = True
+                    if os.path.isdir(upload_path):
+                        _merge_move_dir(upload_path, os.path.join(work_dir, folder_name))
+                    dashboard.refresh(
+                        force=True,
+                        text_line=f"[upload] {folder_name}: gagal",
+                    )
+            except Exception as error:
+                backup_failed[0] = True
+                backup_errors.append(error)
+                if os.path.isdir(upload_path):
+                    _merge_move_dir(upload_path, os.path.join(work_dir, folder_name))
+            finally:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                with dashboard._lock:
+                    dashboard.upload_active = max(0, dashboard.upload_active - 1)
+                dashboard.refresh(force=True)
+
     copy_thread = threading.Thread(target=_copy_worker, daemon=True)
     extract_thread = threading.Thread(target=_extract_worker, daemon=True)
+    backup_thread = threading.Thread(target=_backup_worker, daemon=True) if backup else None
     copy_thread.start()
     extract_thread.start()
+    if backup_thread is not None:
+        backup_thread.start()
 
     grand_before = 0
     grand_after = 0
+    upload_seq = 0
 
     def _on_progress(event):
         if event.stage not in ("video", "image"):
@@ -1507,7 +1597,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             task = convert_queue.get()
             if task is None:
                 break
-            kind, target_path = task
+            kind, target_path, source_names = task
             if kind == "dir":
                 item_before = _folder_total_bytes(target_path)
                 grand_before += item_before
@@ -1541,6 +1631,14 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     dashboard.live_convert_bytes = 0
                     dashboard.after_bytes = grand_after
                 dashboard.refresh(force=True)
+                if backup and os.path.isdir(target_path):
+                    upload_seq += 1
+                    folder_name = os.path.basename(target_path)
+                    job_dir = os.path.join(uploading_dir, f"job_{upload_seq}")
+                    os.makedirs(job_dir, exist_ok=True)
+                    upload_path = os.path.join(job_dir, folder_name)
+                    shutil.move(target_path, upload_path)
+                    backup_queue.put((upload_path, job_dir, folder_name, source_names))
             else:
                 item_before = _entry_size_bytes(target_path)
                 grand_before += item_before
@@ -1573,6 +1671,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
         copy_thread.join()
         extract_thread.join()
+        if backup_thread is not None:
+            with dashboard._lock:
+                dashboard.phase = "Grouping, 7z & Backup Drive"
+            dashboard.refresh(force=True)
+            backup_queue.put(None)
+            backup_thread.join()
     finally:
         stop_ticker.set()
         if ticker_thread.is_alive():
@@ -1582,6 +1686,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         print(f"Peringatan error copy: {copy_errors[0]}", flush=True)
     if extract_errors:
         print(f"Peringatan error extract: {extract_errors[0]}", flush=True)
+    if backup_errors:
+        print(f"Peringatan error upload: {backup_errors[0]}", flush=True)
 
     if grand_before > 0:
         saved_pct = (grand_before - grand_after) / grand_before * 100
@@ -1593,30 +1699,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             ),
         )
 
-    ok = True
+    ok = not backup_failed[0]
     if backup:
-        with dashboard._lock:
-            dashboard.phase = "Grouping, 7z & Backup Drive"
-        dashboard.refresh(force=True)
+        shutil.rmtree(uploading_dir, ignore_errors=True)
 
-        backup_targets = []
-        subdirs = [
-            os.path.join(work_dir, name)
-            for name in sorted(os.listdir(work_dir))
-            if not name.startswith(".") and os.path.isdir(os.path.join(work_dir, name))
-        ]
-        for subdir_path in subdirs:
-            backup_targets.append(os.path.join(backup_root, os.path.basename(subdir_path)))
-            if not archive_and_backup_path(
-                subdir_path,
-                backup_root=backup_root,
-                max_bytes=max_bytes,
-                quiet=quiet,
-                password=password,
-            ):
-                ok = False
-
-        loose_groups = group_items_by_size(work_dir, max_bytes=max_bytes)
+        loose_targets = []
+        loose_groups = group_items_by_size(work_dir, max_bytes=max_bytes) if ok else []
         if loose_groups:
             if not compress_groups_with_7z(
                 work_dir,
@@ -1640,31 +1728,26 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             if os.path.exists(dst_item):
                                 os.remove(dst_item)
                             shutil.move(src_item, dst_item)
-                            backup_targets.append(dst_item)
+                            loose_targets.append(dst_item)
 
-        if had_work_pass and password:
+        if had_work_pass and password and not os.path.isfile(work_pass_file):
             os.makedirs(work_dir, exist_ok=True)
             with open(work_pass_file, "w", encoding="utf-8") as file:
                 file.write(f"{password}\n")
 
         if ok and cleanup_source and not copy_errors:
-            has_archives = False
-            for target in backup_targets:
-                if os.path.isfile(target) and ".7z" in os.path.basename(target).lower():
-                    has_archives = True
-                    break
-                if os.path.isdir(target) and any(
-                    ".7z" in name.lower() for name in os.listdir(target)
-                ):
-                    has_archives = True
-                    break
-            if has_archives:
-                for item in os.listdir(source_dir):
-                    item_path = os.path.join(source_dir, item)
-                    if os.path.isdir(item_path):
-                        shutil.rmtree(item_path)
-                    else:
-                        os.remove(item_path)
+            has_loose_archives = any(
+                os.path.isfile(target) and ".7z" in os.path.basename(target).lower()
+                for target in loose_targets
+            )
+            if has_loose_archives:
+                remaining_files = [
+                    item
+                    for item in os.listdir(source_dir)
+                    if not os.path.isdir(os.path.join(source_dir, item))
+                ]
+                _cleanup_source_names(remaining_files)
+            if cleaned_source_names:
                 print("Isi folder sumber telah dibersihkan setelah backup terverifikasi.", flush=True)
 
     with dashboard._lock:
