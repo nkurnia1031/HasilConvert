@@ -1086,6 +1086,7 @@ class ColabLiveDisplay:
         self.skipped = 0
         self.failed = 0
         self.active_files = {}
+        self.active_folder_info = ""
         self.before_bytes = 0
         self.after_bytes = 0
         self.live_convert_bytes = 0
@@ -1214,13 +1215,14 @@ class ColabLiveDisplay:
             if self.before_bytes > 0
             else 0.0
         )
+        folder_part = f" | Aktif: {self.active_folder_info}" if self.active_folder_info else ""
         return (
             f"[{self._elapsed_str()}] {self.phase} | "
             f"Copy {self.copy_done}/{self.total_units} ({_format_size(current_copy_bytes)}) | "
             f"Extract {self.extract_done}/{self.total_units} | "
             f"Media {processed}/{self.files_discovered} "
             f"(done:{self.done} skip:{self.skipped} fail:{self.failed} aktif:{len(self.active_files)}) | "
-            f"Upload {self.upload_done}/{self.folders_discovered} | "
+            f"Upload {self.upload_done}/{self.folders_discovered}{folder_part} | "
             f"Ukuran {_format_size(self.before_bytes)} -> {_format_size(current_after)} ({saved_pct:.1f}%)"
         )
 
@@ -1500,11 +1502,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             if item is None:
                 break
             upload_path, job_dir, folder_name, src_names = item
+            upload_bytes = _folder_total_bytes(upload_path)
             with dashboard._lock:
                 dashboard.upload_active += 1
             dashboard.refresh(
                 force=True,
-                text_line=f"[upload] {folder_name}: mulai grouping, 7z & upload",
+                text_line=f"[upload] {folder_name}: mulai grouping, 7z & upload ({_format_size(upload_bytes)})",
             )
             try:
                 folder_ok = archive_and_backup_path(
@@ -1599,13 +1602,26 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 break
             kind, target_path, source_names = task
             if kind == "dir":
+                folder_name = os.path.basename(target_path)
+                sub_folders = 0
+                total_files = 0
+                for _, dirs, files in os.walk(target_path):
+                    sub_folders += len(dirs)
+                    total_files += len(files)
                 item_before = _folder_total_bytes(target_path)
                 grand_before += item_before
                 active_convert_dir[0] = target_path
+                folder_info = (
+                    f"{folder_name} ({sub_folders} folder, {total_files} file, {_format_size(item_before)})"
+                )
                 with dashboard._lock:
                     dashboard.before_bytes = grand_before
                     dashboard.live_convert_bytes = item_before
-                dashboard.refresh(force=True)
+                    dashboard.active_folder_info = folder_info
+                dashboard.refresh(
+                    force=True,
+                    text_line=f"[convert] {folder_info}: mulai",
+                )
                 with open(os.devnull, "w", encoding="utf-8") as devnull:
                     ctx_out = redirect_stdout(devnull) if quiet else redirect_stdout(sys.stdout)
                     ctx_err = redirect_stderr(devnull) if quiet else redirect_stderr(sys.stderr)
@@ -1630,7 +1646,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     dashboard.folders_done += 1
                     dashboard.live_convert_bytes = 0
                     dashboard.after_bytes = grand_after
-                dashboard.refresh(force=True)
+                    dashboard.active_folder_info = ""
+                dashboard.refresh(
+                    force=True,
+                    text_line=f"[convert] {folder_name}: selesai ({_format_size(item_before)} -> {_format_size(item_after)})",
+                )
                 if backup and os.path.isdir(target_path):
                     upload_seq += 1
                     folder_name = os.path.basename(target_path)

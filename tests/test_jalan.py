@@ -832,6 +832,7 @@ class JalanTests(unittest.TestCase):
             dash.copy_done = 2
             dash.files_discovered = 10
             dash.done = 4
+            dash.active_folder_info = "Adventures (2 folder, 10 file, 500.00 MB)"
             dash.refresh(force=True)
 
             self.assertTrue(log_path.is_file())
@@ -839,6 +840,7 @@ class JalanTests(unittest.TestCase):
             self.assertIn("Copy, Extract & Convert", content)
             self.assertIn("Copy 2/3", content)
             self.assertIn("Media 4/10", content)
+            self.assertIn("Aktif: Adventures (2 folder, 10 file, 500.00 MB)", content)
 
     def test_run_colab_pipeline_streams_upload_per_subfolder_while_next_converts(self):
         import shutil
@@ -909,6 +911,10 @@ class JalanTests(unittest.TestCase):
             self.assertTrue((backup_root / "Adventures" / "group 1.7z.001").is_file())
             self.assertTrue((backup_root / "worker-1" / "group 1.7z.001").is_file())
             self.assertEqual(list(source_dir.iterdir()), [])
+            log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
+            self.assertIn("[convert] Adventures (0 folder, 1 file, 7 B): mulai", log_content)
+            self.assertIn("[convert] Adventures: selesai (7 B -> 7 B)", log_content)
+            self.assertIn("[upload] Adventures: mulai grouping, 7z & upload (7 B)", log_content)
 
 
 if __name__ == "__main__":
