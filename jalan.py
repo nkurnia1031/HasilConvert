@@ -849,13 +849,19 @@ def compress_groups_with_7z(root_path, group_names=None, quiet=False, password=N
     return all_ok
 
 
+def _ensure_drive_mount_ready(backup_root):
+    if backup_root.startswith("/content/drive/MyDrive") and not os.path.isdir("/content/drive/MyDrive"):
+        print("Google Drive belum ter-mount (/content/drive/MyDrive tidak ditemukan); pemindahan dilewati.", flush=True)
+        return False
+    return True
+
+
 def move_to_drive_backup(root_path, backup_root=DRIVE_BACKUP_DIR):
     abs_root = os.path.abspath(root_path)
     if not os.path.isdir(abs_root):
         return False
 
-    if backup_root.startswith("/content/drive/MyDrive") and not os.path.isdir("/content/drive/MyDrive"):
-        print("Google Drive belum ter-mount (/content/drive/MyDrive tidak ditemukan); pemindahan dilewati.", flush=True)
+    if not _ensure_drive_mount_ready(backup_root):
         return False
 
     pass_file = os.path.join(abs_root, ".pass")
@@ -897,6 +903,36 @@ def archive_and_backup_path(root_path, backup_root=DRIVE_BACKUP_DIR,
         if not ok:
             return False
     return move_to_drive_backup(root_path, backup_root=backup_root)
+
+
+def _backup_loose_files(work_dir, backup_root=DRIVE_BACKUP_DIR,
+                        max_bytes=MAX_GROUP_BYTES, quiet=False, password=None):
+    loose_groups = group_items_by_size(work_dir, max_bytes=max_bytes)
+    if not loose_groups:
+        return True, []
+    if not compress_groups_with_7z(
+        work_dir,
+        group_names=loose_groups,
+        quiet=quiet,
+        password=password,
+    ):
+        return False, []
+    if not _ensure_drive_mount_ready(backup_root):
+        return False, []
+
+    os.makedirs(backup_root, exist_ok=True)
+    moved_targets = []
+    for name in sorted(os.listdir(work_dir)):
+        if name.startswith("."):
+            continue
+        src_item = os.path.join(work_dir, name)
+        if os.path.isfile(src_item):
+            dst_item = os.path.join(backup_root, name)
+            if os.path.exists(dst_item):
+                os.remove(dst_item)
+            shutil.move(src_item, dst_item)
+            moved_targets.append(dst_item)
+    return True, moved_targets
 
 
 def process_file(file_path, console=None, video_converter=None, image_compressor=None,
@@ -1722,33 +1758,15 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     ok = not backup_failed[0]
     if backup:
         shutil.rmtree(uploading_dir, ignore_errors=True)
-
         loose_targets = []
-        loose_groups = group_items_by_size(work_dir, max_bytes=max_bytes) if ok else []
-        if loose_groups:
-            if not compress_groups_with_7z(
+        if ok:
+            ok, loose_targets = _backup_loose_files(
                 work_dir,
-                group_names=loose_groups,
+                backup_root=backup_root,
+                max_bytes=max_bytes,
                 quiet=quiet,
                 password=password,
-            ):
-                ok = False
-            else:
-                if backup_root.startswith("/content/drive/MyDrive") and not os.path.isdir("/content/drive/MyDrive"):
-                    print("Google Drive belum ter-mount (/content/drive/MyDrive tidak ditemukan); pemindahan dilewati.", flush=True)
-                    ok = False
-                else:
-                    os.makedirs(backup_root, exist_ok=True)
-                    for name in sorted(os.listdir(work_dir)):
-                        if name.startswith("."):
-                            continue
-                        src_item = os.path.join(work_dir, name)
-                        if os.path.isfile(src_item):
-                            dst_item = os.path.join(backup_root, name)
-                            if os.path.exists(dst_item):
-                                os.remove(dst_item)
-                            shutil.move(src_item, dst_item)
-                            loose_targets.append(dst_item)
+            )
 
         if had_work_pass and password and not os.path.isfile(work_pass_file):
             os.makedirs(work_dir, exist_ok=True)
