@@ -916,6 +916,67 @@ class JalanTests(unittest.TestCase):
             self.assertIn("[convert] Adventures: selesai (7 B -> 7 B)", log_content)
             self.assertIn("[upload] Adventures: mulai grouping, 7z & upload (7 B)", log_content)
 
+    def test_run_colab_pipeline_logs_detailed_subfolder_and_inner_folder_progress(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            source_dir.mkdir()
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("pass123\n", encoding="utf-8")
+
+            sub_a = source_dir / "sub_folder_a"
+            f1 = sub_a / "part1"
+            f2 = sub_a / "part2"
+            f1.mkdir(parents=True)
+            f2.mkdir(parents=True)
+            (f1 / "v1.mp4").write_bytes(b"a" * 100)
+            (f2 / "v2.mp4").write_bytes(b"b" * 200)
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).rglob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * (len(item.read_bytes()) // 2))
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            with patch.object(jalan.subprocess, "run", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                )
+
+            self.assertTrue(ok)
+            log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
+            self.assertIn("sub_folder_a", log_content)
+            self.assertIn("folder: 1/2", log_content)
+            self.assertIn("files_total: 1/2", log_content)
+            self.assertIn("size_total: 300 B ->", log_content)
+            self.assertIn("folder 1/2", log_content)
+            self.assertIn("files: 1/1", log_content)
+            self.assertIn("size: 100 B -> 50 B (hemat 50.0%)", log_content)
+
 
 if __name__ == "__main__":
     unittest.main()

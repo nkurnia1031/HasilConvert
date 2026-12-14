@@ -711,6 +711,23 @@ def _entry_size_bytes(entry_path):
     return _folder_total_bytes(entry_path)
 
 
+def _dir_direct_bytes(dir_path):
+    if not os.path.isdir(dir_path):
+        return 0
+    total = 0
+    try:
+        for name in os.listdir(dir_path):
+            filepath = os.path.join(dir_path, name)
+            if os.path.isfile(filepath):
+                try:
+                    total += os.path.getsize(filepath)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
 def _read_pass_file(pass_file):
     if not pass_file or not os.path.isfile(pass_file):
         return None
@@ -1123,6 +1140,7 @@ class ColabLiveDisplay:
         self.failed = 0
         self.active_files = {}
         self.active_folder_info = ""
+        self.active_folder_detail = ""
         self.before_bytes = 0
         self.after_bytes = 0
         self.live_convert_bytes = 0
@@ -1252,6 +1270,7 @@ class ColabLiveDisplay:
             else 0.0
         )
         folder_part = f" | Aktif: {self.active_folder_info}" if self.active_folder_info else ""
+        detail_part = f"\n{self.active_folder_detail}" if self.active_folder_detail else ""
         return (
             f"[{self._elapsed_str()}] {self.phase} | "
             f"Copy {self.copy_done}/{self.total_units} ({_format_size(current_copy_bytes)}) | "
@@ -1260,6 +1279,7 @@ class ColabLiveDisplay:
             f"(done:{self.done} skip:{self.skipped} fail:{self.failed} aktif:{len(self.active_files)}) | "
             f"Upload {self.upload_done}/{self.folders_discovered}{folder_part} | "
             f"Ukuran {_format_size(self.before_bytes)} -> {_format_size(current_after)} ({saved_pct:.1f}%)"
+            f"{detail_part}"
         )
 
     def _write_log_line(self, now, force=False, text_line=None):
@@ -1598,13 +1618,49 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     grand_before = 0
     grand_after = 0
     upload_seq = 0
+    active_sub_state = None
+
+    def _format_active_detail(state):
+        if not state:
+            return ""
+        total_dirs = state["total_dirs"]
+        cur_key = state["current_dir_key"]
+        cur_idx = state["dir_index"].get(cur_key, 0) if cur_key else 0
+        sub_before = state["sub_before_bytes"]
+        sub_after = _folder_total_bytes(state["target_path"])
+        sub_pct = ((sub_before - sub_after) / sub_before * 100) if sub_before > 0 else 0.0
+        lines = [
+            state["folder_name"],
+            f"folder: {cur_idx}/{total_dirs}",
+            f"files_total: {state['sub_done']}/{state['sub_total_files']}",
+            f"size_total: {_format_size(sub_before)} -> {_format_size(sub_after)} (hemat {sub_pct:.1f}%)",
+        ]
+        if cur_key and cur_key in state["dir_totals"]:
+            dir_done = state["dir_done"].get(cur_key, 0)
+            dir_total = state["dir_totals"][cur_key]
+            dir_before = state["dir_before_bytes"].get(cur_key, 0)
+            dir_after = _dir_direct_bytes(state["dir_paths"][cur_key])
+            dir_pct = ((dir_before - dir_after) / dir_before * 100) if dir_before > 0 else 0.0
+            lines.extend([
+                f"folder {cur_idx}/{total_dirs}",
+                f"files: {dir_done}/{dir_total}",
+                f"size: {_format_size(dir_before)} -> {_format_size(dir_after)} (hemat {dir_pct:.1f}%)",
+            ])
+        return "\n".join(lines)
 
     def _on_progress(event):
         if event.stage not in ("video", "image"):
             return
+        event_dir_key = os.path.normcase(os.path.dirname(os.path.abspath(event.path)))
         if event.status == "started":
+            detail = ""
+            if active_sub_state is not None and event_dir_key in active_sub_state["dir_totals"]:
+                active_sub_state["current_dir_key"] = event_dir_key
+                detail = _format_active_detail(active_sub_state)
             with dashboard._lock:
                 dashboard.active_files[event.path] = 0.0
+                if detail:
+                    dashboard.active_folder_detail = detail
             dashboard.refresh()
             return
         if event.status == "progress":
@@ -1615,6 +1671,15 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             return
         if event.status not in TERMINAL_STATUSES:
             return
+        detail = ""
+        if active_sub_state is not None:
+            active_sub_state["sub_done"] += 1
+            if event_dir_key in active_sub_state["dir_totals"]:
+                active_sub_state["current_dir_key"] = event_dir_key
+                active_sub_state["dir_done"][event_dir_key] = (
+                    active_sub_state["dir_done"].get(event_dir_key, 0) + 1
+                )
+            detail = _format_active_detail(active_sub_state)
         with dashboard._lock:
             dashboard.active_files.pop(event.path, None)
             if event.status == "completed":
@@ -1623,12 +1688,15 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 dashboard.skipped += 1
             elif event.status == "failed":
                 dashboard.failed += 1
+            if detail:
+                dashboard.active_folder_detail = detail
             processed = dashboard.done + dashboard.skipped + dashboard.failed
             total_files = dashboard.files_discovered
             skipped = dashboard.skipped
             done = dashboard.done
         dashboard.refresh(
-            text_line=f"proses {processed}/{total_files} skipped:{skipped} done:{done}"
+            force=bool(detail),
+            text_line=detail or f"proses {processed}/{total_files} skipped:{skipped} done:{done}",
         )
 
     try:
@@ -1639,21 +1707,55 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             kind, target_path, source_names = task
             if kind == "dir":
                 folder_name = os.path.basename(target_path)
-                sub_folders = 0
-                total_files = 0
-                for _, dirs, files in os.walk(target_path):
-                    sub_folders += len(dirs)
-                    total_files += len(files)
+                _, _, directory_files = discover_media(target_path)
+                media_dirs = [
+                    d for d, files in directory_files.items()
+                    if files["videos"] or files["images"]
+                ] or list(directory_files.keys())
+                dir_index = {}
+                dir_totals = {}
+                dir_before_bytes = {}
+                dir_paths = {}
+                for idx, d in enumerate(media_dirs, start=1):
+                    key = os.path.normcase(os.path.abspath(d))
+                    files = directory_files[d]
+                    dir_index[key] = idx
+                    dir_totals[key] = len(files["videos"]) + len(files["images"])
+                    dir_before_bytes[key] = _dir_direct_bytes(d)
+                    dir_paths[key] = d
+
+                sub_folders = max(0, len(directory_files) - 1)
+                total_files = sum(dir_totals.values())
                 item_before = _folder_total_bytes(target_path)
                 grand_before += item_before
                 active_convert_dir[0] = target_path
+                active_sub_state = {
+                    "folder_name": folder_name,
+                    "target_path": target_path,
+                    "total_dirs": len(media_dirs),
+                    "dir_index": dir_index,
+                    "dir_totals": dir_totals,
+                    "dir_before_bytes": dir_before_bytes,
+                    "dir_paths": dir_paths,
+                    "dir_done": {},
+                    "sub_total_files": total_files,
+                    "sub_done": 0,
+                    "sub_before_bytes": item_before,
+                    "current_dir_key": (
+                        os.path.normcase(os.path.abspath(media_dirs[0]))
+                        if media_dirs
+                        else None
+                    ),
+                }
                 folder_info = (
                     f"{folder_name} ({sub_folders} folder, {total_files} file, {_format_size(item_before)})"
                 )
+                detail = _format_active_detail(active_sub_state)
                 with dashboard._lock:
                     dashboard.before_bytes = grand_before
                     dashboard.live_convert_bytes = item_before
                     dashboard.active_folder_info = folder_info
+                    dashboard.active_folder_detail = detail
                 dashboard.refresh(
                     force=True,
                     text_line=f"[convert] {folder_info}: mulai",
@@ -1676,6 +1778,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         except Exception as error:
                             print(f"Error gambar: {error}", file=sys.__stdout__, flush=True)
                 active_convert_dir[0] = None
+                active_sub_state = None
                 item_after = _folder_total_bytes(target_path)
                 grand_after += item_after
                 with dashboard._lock:
@@ -1683,6 +1786,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     dashboard.live_convert_bytes = 0
                     dashboard.after_bytes = grand_after
                     dashboard.active_folder_info = ""
+                    dashboard.active_folder_detail = ""
                 dashboard.refresh(
                     force=True,
                     text_line=f"[convert] {folder_name}: selesai ({_format_size(item_before)} -> {_format_size(item_after)})",
