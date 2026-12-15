@@ -391,7 +391,9 @@ def archive_images_in_folder(
 
 
 def compress_images(
-    source_folder, progress_callback: Optional[ProgressCallback] = None
+    source_folder,
+    progress_callback: Optional[ProgressCallback] = None,
+    archive=True,
 ):
     if not os.path.isdir(source_folder):
         print(f"Folder tidak ditemukan: {source_folder}")
@@ -436,6 +438,9 @@ def compress_images(
             progress_callback=progress_callback,
         ) is False:
             failures += 1
+
+    if not archive:
+        return 1 if failures else 0
 
     archive_failures = 0
     for root, dirs, _ in os.walk(source_folder):

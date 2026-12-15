@@ -1,0 +1,3 @@
+# Rolling encrypted Colab handoff
+
+The Colab pipeline checkpoints completed or preserved source items into rolling 2000 MiB 7z groups and uploads each group while later items continue processing. A partial source stays in Drive with an encrypted handoff record until all of its items are safely archived, so a later session can resume without repeating completed work. The handoff and 7z archives use the same user-entered password; there is no recovery key because the user requires password-only access. This favors recoverable partial progress under Colab's limited runtime over waiting for a whole folder to finish, while leaving work since the last uploaded group subject to retry after an abrupt runtime loss.
