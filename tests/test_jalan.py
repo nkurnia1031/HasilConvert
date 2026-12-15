@@ -933,7 +933,7 @@ class JalanTests(unittest.TestCase):
             self.assertEqual(converter_calls, ["AlbumA"])
             self.assertEqual(len(sevenz_calls), 1)
 
-    def test_partial_batches_resume_without_reconverting_uploaded_files(self):
+    def test_folder_parsial_resumes_without_reconverting_uploaded_files(self):
         import shutil
         import subprocess
         import time
@@ -950,9 +950,10 @@ class JalanTests(unittest.TestCase):
             for folder_index in range(1, 6):
                 child = album / str(folder_index)
                 child.mkdir()
-                count = 6 if folder_index == 5 else 1
+                count = 3 if folder_index == 5 else 1
                 for file_index in range(count):
-                    (child / f"clip-{file_index}.ts").write_bytes(b"xx")
+                    payload = b"xxxxx" if folder_index == 5 else b"xx"
+                    (child / f"clip-{file_index}.ts").write_bytes(payload)
 
             run_number = [0]
             converted_by_run = {1: [], 2: []}
@@ -967,7 +968,7 @@ class JalanTests(unittest.TestCase):
                     progress_callback(
                         ProgressEvent(str(item), "video", "completed", percent=100)
                     )
-                    if run_number[0] == 1 and item.parent.name == "5" and index >= 8:
+                    if run_number[0] == 1 and item.parent.name == "5" and index >= 6:
                         deadline = time.monotonic() + 5
                         partial_archive = backup_root / "Album" / "5" / "group 1.7z.001"
                         while time.monotonic() < deadline:
@@ -979,7 +980,7 @@ class JalanTests(unittest.TestCase):
                                 break
                             time.sleep(0.02)
                         self.assertTrue(first_partial_archive_visible[0])
-                        self.assertTrue((album / "5" / "clip-4.ts").is_file())
+                        self.assertTrue((album / "5" / "clip-2.ts").is_file())
 
             def fake_image_compressor(path, progress_callback=None):
                 return None
@@ -1008,7 +1009,7 @@ class JalanTests(unittest.TestCase):
                         str(source_dir),
                         str(work_dir),
                         backup_root=str(backup_root),
-                        max_bytes=8,
+                        max_bytes=10,
                         backup=True,
                         cleanup_source=True,
                         shutdown=False,
@@ -1036,18 +1037,13 @@ class JalanTests(unittest.TestCase):
                     "4/clip-0.ts",
                     "5/clip-0.ts",
                     "5/clip-1.ts",
-                    "5/clip-2.ts",
-                    "5/clip-3.ts",
                 ],
             )
 
             sevenz_calls[0] = 0
             self.assertTrue(run_once(2))
-            self.assertEqual(len(converted_by_run[1]), 10)
-            self.assertEqual(
-                converted_by_run[2],
-                ["5/clip-4.ts", "5/clip-5.ts"],
-            )
+            self.assertEqual(len(converted_by_run[1]), 7)
+            self.assertEqual(converted_by_run[2], ["5/clip-2.ts"])
             self.assertTrue((backup_root / "Album" / "5" / "group 2.7z.001").is_file())
             self.assertFalse(album.exists())
 
@@ -1113,6 +1109,56 @@ class JalanTests(unittest.TestCase):
             self.assertFalse(record["files"]["1/clip-2.ts"]["resume_skip"])
             self.assertTrue((backup_root / "Album" / "group 1.7z.001").is_file())
 
+    def test_converter_exception_keeps_unfinished_item_for_the_next_run(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_work"
+            backup_root = root / "drive_hasil"
+            source_file = source_dir / "Album" / "1" / "unfinished.ts"
+            source_file.parent.mkdir(parents=True)
+            source_file.write_bytes(b"video")
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("retry_secret\n", encoding="utf-8")
+
+            def fake_7z(command, cwd=None, **kwargs):
+                if command[0] != "7z":
+                    return subprocess.CompletedProcess(command, 0, stdout="")
+                Path(cwd, f"{command[2]}.001").write_bytes(b"encrypted archive")
+                shutil.rmtree(Path(cwd, command[3]))
+                return subprocess.CompletedProcess(command, 0)
+
+            def fail_video_conversion(*args, **kwargs):
+                raise RuntimeError("converter stopped early")
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=1000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fail_video_conversion,
+                    image_compressor=lambda *args, **kwargs: None,
+                )
+
+            self.assertFalse(ok)
+            self.assertTrue(source_file.is_file())
+            state = load_handoff(source_dir / ".handoff" / "state.enc", "retry_secret")
+            record = next(iter(state["sources"].values()))
+            self.assertEqual(record["status"], "partial")
+            self.assertFalse(record["files"]["1/unfinished.ts"]["resume_skip"])
+
     def test_wrong_handoff_password_stops_before_copy_or_source_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1168,6 +1214,12 @@ class JalanTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue((source_dir / "clip.mp4").is_file())
             self.assertFalse(work_dir.exists())
+
+    def test_session_password_environment_is_read_without_a_password_file(self):
+        with patch.dict(os.environ, {"HASILCONVERT_PASSWORD": "  session secret  "}):
+            self.assertEqual(
+                jalan._read_path_password("/missing/source"), "session secret"
+            )
 
     def test_colab_live_display_writes_progress_log(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
