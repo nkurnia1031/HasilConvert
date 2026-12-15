@@ -18,7 +18,7 @@ def _with_sudo(cmd):
 
 
 def _ensure_dependencies():
-    required = ("7z", "unar")
+    required = ("7z",)
     missing = [tool for tool in required if not shutil.which(tool)]
     if not missing:
         return True
@@ -247,17 +247,8 @@ def extract_archive(filepath, password=None, interactive=True, quiet=False):
     extract_dir = os.path.join(folder, base_name)
     extract_dir_preexisting = os.path.isdir(extract_dir)
 
-    if lower.endswith(('.7z', '.7z.001', '.zip')):
-        def builder(p):
-            return [
-                '7z', 'x',
-                '-y',
-                filepath,
-                f'-o{extract_dir}'
-            ]
-
-    elif lower.endswith('.rar'):
-        def builder(p):
+    if lower.endswith(('.7z', '.7z.001', '.zip', '.rar')):
+        def builder(_password):
             return [
                 '7z', 'x',
                 '-y',

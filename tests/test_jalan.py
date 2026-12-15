@@ -38,6 +38,95 @@ class JalanTests(unittest.TestCase):
             )
             self.assertTrue(jalan._verified_archive_parts(parts, str(backup_root)))
 
+    def test_archive_batch_requires_drive_parts_to_match_source_sizes(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            batch_dir = root / "batch"
+            batch_dir.mkdir()
+            (batch_dir / "group 1.7z.001").write_bytes(b"first volume")
+            (batch_dir / "group 1.7z.002").write_bytes(b"second volume")
+            real_move = shutil.move
+
+            def truncate_second_volume(source, destination):
+                result = real_move(source, destination)
+                if source.endswith(".002"):
+                    Path(destination).write_bytes(b"short")
+                return result
+
+            with patch.object(jalan.shutil, "move", side_effect=truncate_second_volume):
+                moved_parts = jalan._move_archive_batch_to_drive(
+                    str(batch_dir), str(root / "drive"), "", before_parts=[]
+                )
+
+            self.assertEqual(moved_parts, [])
+
+    def test_loose_video_is_checkpointed_and_skipped_after_verified_upload(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_work"
+            backup_root = root / "drive_hasil"
+            source_dir.mkdir()
+            work_dir.mkdir()
+            source_video = source_dir / "clip.ts"
+            source_video.write_bytes(b"video source")
+            (work_dir / ".pass").write_text("shared secret\n", encoding="utf-8")
+            converter_calls = []
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                converter_calls.append(Path(path).name)
+                recode = Path(path).with_name("clip_recode.mp4")
+                recode.write_bytes(b"converted video")
+                Path(path).unlink()
+                progress_callback(
+                    ProgressEvent(str(Path(path)), "video", "completed", percent=100)
+                )
+
+            def fake_7z(command, cwd=None, **kwargs):
+                if command[0] != "7z":
+                    return subprocess.CompletedProcess(command, 0, stdout="")
+                Path(cwd, f"{command[2]}.001").write_bytes(b"encrypted archive")
+                shutil.rmtree(Path(cwd, command[3]))
+                return subprocess.CompletedProcess(command, 0)
+
+            def run_once():
+                with patch.object(
+                    jalan.img_compress,
+                    "get_supported_image_extensions",
+                    return_value=set(),
+                ), patch.object(
+                    jalan.convert,
+                    "convert_ts_to_mp4",
+                    side_effect=fake_video_converter,
+                ), patch.object(
+                    jalan, "run_7z", side_effect=fake_7z
+                ), redirect_stdout(io.StringIO()):
+                    return jalan.run_colab_pipeline(
+                        str(source_dir),
+                        str(work_dir),
+                        backup_root=str(backup_root),
+                        backup=True,
+                        cleanup_source=False,
+                        shutdown=False,
+                        quiet=True,
+                        video_converter=fake_video_converter,
+                        image_compressor=lambda *args, **kwargs: None,
+                    )
+
+            self.assertTrue(run_once())
+            self.assertTrue((backup_root / "group 1.7z.001").is_file())
+            state = load_handoff(source_dir / ".handoff" / "state.enc", "shared secret")
+            record = next(iter(state["sources"].values()))
+            self.assertEqual(record["status"], "uploaded")
+
+            self.assertTrue(run_once())
+            self.assertEqual(converter_calls, ["clip.ts"])
+
     def test_captures_normal_script_output_inside_log_panel(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
