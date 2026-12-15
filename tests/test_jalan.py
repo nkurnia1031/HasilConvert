@@ -14,7 +14,7 @@ from media_progress import ProgressEvent
 
 
 class JalanTests(unittest.TestCase):
-    def test_handoff_volume_verification_requires_contiguous_present_parts(self):
+    def test_catatan_handoff_requires_all_7z_volume_parts(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             backup_root = Path(temporary_directory)
             archive_dir = backup_root / "Album"
@@ -61,6 +61,29 @@ class JalanTests(unittest.TestCase):
                 )
 
             self.assertEqual(moved_parts, [])
+
+    def test_source_fingerprint_changes_when_content_changes_with_same_size_and_mtime(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source_dir = Path(temporary_directory)
+            source_file = source_dir / "clip.ts"
+            source_file.write_bytes(b"first")
+            original_stat = source_file.stat()
+            original_fingerprint = jalan._source_fingerprint(
+                str(source_dir), (source_file.name,)
+            )
+
+            source_file.write_bytes(b"other")
+            os.utime(
+                source_file,
+                ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+            )
+
+            self.assertEqual(source_file.stat().st_size, original_stat.st_size)
+            self.assertEqual(source_file.stat().st_mtime_ns, original_stat.st_mtime_ns)
+            self.assertNotEqual(
+                jalan._source_fingerprint(str(source_dir), (source_file.name,)),
+                original_fingerprint,
+            )
 
     def test_loose_video_is_checkpointed_and_skipped_after_verified_upload(self):
         import shutil
@@ -1116,7 +1139,7 @@ class JalanTests(unittest.TestCase):
             state = load_handoff(source_dir / ".handoff" / "state.enc", "resume_secret")
             record = next(iter(state["sources"].values()))
             self.assertEqual(record["status"], "partial")
-            self.assertIn("5", record["large_children"])
+            self.assertIn("5", record["child_destinations"])
             self.assertEqual(
                 sorted(record["files"]),
                 [
@@ -1135,6 +1158,74 @@ class JalanTests(unittest.TestCase):
             self.assertEqual(converted_by_run[2], ["5/clip-2.ts"])
             self.assertTrue((backup_root / "Album" / "5" / "group 2.7z.001").is_file())
             self.assertFalse(album.exists())
+
+    def test_folder_parsial_keeps_underfilled_child_group_in_child_destination(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_work"
+            backup_root = root / "drive_hasil"
+            source_dir.mkdir()
+            work_dir.mkdir()
+            album = source_dir / "Album"
+            completed_video = album / "1" / "completed.ts"
+            unfinished_video = album / "5" / "unfinished.ts"
+            completed_video.parent.mkdir(parents=True)
+            unfinished_video.parent.mkdir(parents=True)
+            completed_video.write_bytes(b"three bytes")
+            unfinished_video.write_bytes(b"five!")
+            (work_dir / ".pass").write_text("shared secret\n", encoding="utf-8")
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                converted = Path(path) / "1" / "completed.ts"
+                recode = converted.with_name("completed_recode.mp4")
+                recode.write_bytes(b"small")
+                converted.unlink()
+                progress_callback(
+                    ProgressEvent(str(converted), "video", "completed", percent=100)
+                )
+                raise RuntimeError("runtime ended while processing child 5")
+
+            def fake_7z(command, cwd=None, **kwargs):
+                if command[0] != "7z":
+                    return subprocess.CompletedProcess(command, 0, stdout="")
+                Path(cwd, f"{command[2]}.001").write_bytes(b"encrypted archive")
+                shutil.rmtree(Path(cwd, command[3]))
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.object(
+                jalan.img_compress,
+                "get_supported_image_extensions",
+                return_value=set(),
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=lambda *args, **kwargs: None,
+                )
+
+            self.assertFalse(ok)
+            self.assertTrue((backup_root / "Album" / "group 1.7z.001").is_file())
+            self.assertTrue(
+                (backup_root / "Album" / "5" / "group 1.7z.001").is_file()
+            )
+            self.assertFalse((source_dir / "Album" / "1").exists())
+            self.assertTrue((source_dir / "Album" / "5" / "unfinished.ts").is_file())
+            state = load_handoff(source_dir / ".handoff" / "state.enc", "shared secret")
+            record = next(iter(state["sources"].values()))
+            self.assertIn("5", record["child_destinations"])
 
     def test_keyboard_interrupt_flushes_completed_results_without_marking_unit_complete(self):
         import shutil
@@ -1196,7 +1287,9 @@ class JalanTests(unittest.TestCase):
             self.assertTrue(record["files"]["1/clip-0.ts"]["resume_skip"])
             self.assertFalse(record["files"]["1/clip-1.ts"]["resume_skip"])
             self.assertFalse(record["files"]["1/clip-2.ts"]["resume_skip"])
-            self.assertTrue((backup_root / "Album" / "group 1.7z.001").is_file())
+            self.assertTrue(
+                (backup_root / "Album" / "1" / "group 1.7z.001").is_file()
+            )
 
     def test_converter_exception_keeps_unfinished_item_for_the_next_run(self):
         import shutil
@@ -1248,7 +1341,7 @@ class JalanTests(unittest.TestCase):
             self.assertEqual(record["status"], "partial")
             self.assertFalse(record["files"]["1/unfinished.ts"]["resume_skip"])
 
-    def test_wrong_handoff_password_stops_before_copy_or_source_cleanup(self):
+    def test_wrong_catatan_handoff_password_stops_before_copy_or_source_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             source_dir = root / "colab_belum"

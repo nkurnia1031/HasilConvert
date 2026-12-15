@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from getpass import getpass
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -117,7 +117,16 @@ import img_compress
 from sevenzip import run_7z
 
 
-TERMINAL_STATUSES = {"completed", "skipped", "failed"}
+TERMINAL_STATUS_COUNTERS = {
+    "completed": "done",
+    "skipped": "skipped",
+    "failed": "failed",
+}
+TERMINAL_STATUSES = set(TERMINAL_STATUS_COUNTERS)
+IMAGE_COMPRESSION_TEMP_PREFIXES = (
+    ".img_compress_tmp_",
+    ".img_compress_zip_tmp_",
+)
 
 
 @dataclass
@@ -140,6 +149,25 @@ class CheckpointBatch:
     complete_children: list
     unit_complete: bool
     completed_child_paths: dict
+
+
+@dataclass
+class ConversionCheckpoint:
+    unit_key: str
+    source_names: tuple
+    source_fingerprint: object
+    target_path: str
+    folder_name: str
+    children: dict = field(default_factory=dict)
+    child_expected: dict = field(default_factory=dict)
+    child_done: dict = field(default_factory=dict)
+    parent_pending: list = field(default_factory=list)
+    parent_bytes: int = 0
+    parent_children: list = field(default_factory=list)
+    all_source_paths: set = field(default_factory=set)
+    single_file: bool = False
+    terminal_paths: set = field(default_factory=set)
+    lock: object = field(default_factory=threading.Lock)
 
 
 def _new_checkpoint_child_state():
@@ -851,6 +879,11 @@ def _source_fingerprint(source_dir, source_names):
                 "size": stat.st_size if entry_type == "file" else 0,
                 "mtime_ns": (
                     getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))
+                    if entry_type == "file"
+                    else 0
+                ),
+                "ctime_ns": (
+                    getattr(stat, "st_ctime_ns", int(stat.st_ctime * 1_000_000_000))
                     if entry_type == "file"
                     else 0
                 ),
@@ -1752,7 +1785,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         destination_child = destination.split("/")[-1] if "/" in destination else None
         files = []
         completed_child_paths = {
-            child: checkpoint["children"].get(child, {}).get("all_paths", [])
+            child: checkpoint.children.get(child, {}).get("all_paths", [])
             for child in complete_children
         }
         for entry in entries:
@@ -1782,10 +1815,10 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             CheckpointBatch(
                 upload_path=upload_path,
                 job_dir=job_dir,
-                folder_name=checkpoint["folder_name"],
-                source_names=checkpoint["source_names"],
-                source_fingerprint=checkpoint["source_fingerprint"],
-                unit_key=checkpoint["unit_key"],
+                folder_name=checkpoint.folder_name,
+                source_names=checkpoint.source_names,
+                source_fingerprint=checkpoint.source_fingerprint,
+                unit_key=checkpoint.unit_key,
                 destination=destination,
                 files=files,
                 complete_children=list(complete_children),
@@ -1795,18 +1828,18 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         )
 
     def _flush_parent_checkpoint(checkpoint, unit_complete=False):
-        if not checkpoint["parent_pending"] and not unit_complete:
+        if not checkpoint.parent_pending and not unit_complete:
             return
         _queue_checkpoint_batch(
-            checkpoint["parent_pending"],
-            checkpoint["folder_name"],
+            checkpoint.parent_pending,
+            checkpoint.folder_name,
             checkpoint,
-            complete_children=checkpoint["parent_children"],
+            complete_children=checkpoint.parent_children,
             unit_complete=unit_complete,
         )
-        checkpoint["parent_pending"] = []
-        checkpoint["parent_bytes"] = 0
-        checkpoint["parent_children"] = []
+        checkpoint.parent_pending = []
+        checkpoint.parent_bytes = 0
+        checkpoint.parent_children = []
 
     def _store_checkpoint_payload(checkpoint, source_path, status,
                                   resume_skip=True, source_rel=None):
@@ -1818,15 +1851,13 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             except OSError:
                 pass
             return
-        if os.path.basename(source_path).startswith(
-            (".img_compress_tmp_", ".img_compress_zip_tmp_")
-        ):
+        if os.path.basename(source_path).startswith(IMAGE_COMPRESSION_TEMP_PREFIXES):
             return
         source_rel = source_rel or os.path.relpath(
-            source_path, checkpoint["target_path"]
+            source_path, checkpoint.target_path
         ).replace(os.sep, "/")
         archive_rel = os.path.relpath(
-            source_path, checkpoint["target_path"]
+            source_path, checkpoint.target_path
         ).replace(os.sep, "/")
         child = source_rel.split("/", 1)[0] if "/" in source_rel else None
         target = os.path.join(pending_root, *archive_rel.split("/"))
@@ -1843,9 +1874,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             "resume_skip": resume_skip,
             "child": child,
         }
-        checkpoint["all_source_paths"].add(source_rel)
+        checkpoint.all_source_paths.add(source_rel)
         if child:
-            child_state = checkpoint["children"].setdefault(
+            child_state = checkpoint.children.setdefault(
                 child, _new_checkpoint_child_state()
             )
             if child_state["uses_child_destination"]:
@@ -1858,30 +1889,30 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 _flush_parent_checkpoint(checkpoint)
                 _queue_checkpoint_batch(
                     child_state["pending"],
-                    f"{checkpoint['folder_name']}/{child}",
+                    f"{checkpoint.folder_name}/{child}",
                     checkpoint,
                 )
                 child_state["pending"] = []
                 child_state["pending_bytes"] = 0
         else:
-            checkpoint["parent_pending"].append(entry)
-            checkpoint["parent_bytes"] += size_bytes
-            if checkpoint["parent_bytes"] >= max_bytes:
+            checkpoint.parent_pending.append(entry)
+            checkpoint.parent_bytes += size_bytes
+            if checkpoint.parent_bytes >= max_bytes:
                 _flush_parent_checkpoint(checkpoint)
 
     def _finalize_checkpoint_child(checkpoint, child, mark_complete=True,
                                    resume_skip=True):
-        child_state = checkpoint["children"].setdefault(
+        child_state = checkpoint.children.setdefault(
             child, _new_checkpoint_child_state()
         )
         if child_state["complete"]:
             return
-        child_root = os.path.join(checkpoint["target_path"], child)
+        child_root = os.path.join(checkpoint.target_path, child)
         if os.path.isdir(child_root):
             for current_root, directories, files in os.walk(child_root):
                 directories.sort(key=str.casefold)
                 for filename in sorted(files, key=str.casefold):
-                    if filename.startswith((".img_compress_tmp_", ".img_compress_zip_tmp_")):
+                    if filename.startswith(IMAGE_COMPRESSION_TEMP_PREFIXES):
                         continue
                     _store_checkpoint_payload(
                         checkpoint,
@@ -1892,14 +1923,16 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         child_state["complete"] = mark_complete
         if mark_complete:
             child_state["all_paths"] = sorted(
-                path for path in checkpoint["all_source_paths"]
+                path for path in checkpoint.all_source_paths
                 if path == child or path.startswith(child + "/")
             )
-        if child_state["uses_child_destination"]:
+        if child_state["uses_child_destination"] or not mark_complete:
+            if not child_state["uses_child_destination"]:
+                _flush_parent_checkpoint(checkpoint)
             if child_state["pending"]:
                 _queue_checkpoint_batch(
                     child_state["pending"],
-                    f"{checkpoint['folder_name']}/{child}",
+                    f"{checkpoint.folder_name}/{child}",
                     checkpoint,
                     complete_children=(child,) if mark_complete else (),
                 )
@@ -1907,34 +1940,34 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 child_state["pending_bytes"] = 0
             elif mark_complete:
                 _queue_checkpoint_batch(
-                    [], f"{checkpoint['folder_name']}/{child}", checkpoint,
+                    [], f"{checkpoint.folder_name}/{child}", checkpoint,
                     complete_children=(child,),
                 )
         else:
-            checkpoint["parent_pending"].extend(child_state["pending"])
-            checkpoint["parent_bytes"] += child_state["bytes"]
+            checkpoint.parent_pending.extend(child_state["pending"])
+            checkpoint.parent_bytes += child_state["bytes"]
             if mark_complete:
-                checkpoint["parent_children"].append(child)
+                checkpoint.parent_children.append(child)
             child_state["pending"] = []
             child_state["pending_bytes"] = 0
-            if checkpoint["parent_bytes"] >= max_bytes:
+            if checkpoint.parent_bytes >= max_bytes:
                 _flush_parent_checkpoint(checkpoint)
 
     def _flush_checkpoint(checkpoint, unit_complete=True):
-        if checkpoint.get("single_file"):
-            if checkpoint["parent_pending"]:
+        if checkpoint.single_file:
+            if checkpoint.parent_pending:
                 _flush_parent_checkpoint(checkpoint, unit_complete=unit_complete)
             elif unit_complete:
                 _queue_checkpoint_batch(
-                    [], checkpoint["folder_name"], checkpoint,
+                    [], checkpoint.folder_name, checkpoint,
                     unit_complete=True,
                 )
             return
 
-        for child in sorted(checkpoint["children"], key=str.casefold):
-            child_state = checkpoint["children"][child]
-            expected = checkpoint["child_expected"].get(child, 0)
-            done = checkpoint["child_done"].get(child, 0)
+        for child in sorted(checkpoint.children, key=str.casefold):
+            child_state = checkpoint.children[child]
+            expected = checkpoint.child_expected.get(child, 0)
+            done = checkpoint.child_done.get(child, 0)
             child_complete = child_state["complete"] or (
                 expected > 0 and done >= expected
             )
@@ -1948,9 +1981,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     resume_skip=False,
                 )
         # The root itself may contain non-media, failed, or unsupported files.
-        for current_root, _, files in os.walk(checkpoint["target_path"]):
+        for current_root, _, files in os.walk(checkpoint.target_path):
             for filename in sorted(files, key=str.casefold):
-                if filename.startswith((".img_compress_tmp_", ".img_compress_zip_tmp_")):
+                if filename.startswith(IMAGE_COMPRESSION_TEMP_PREFIXES):
                     continue
                 _store_checkpoint_payload(
                     checkpoint,
@@ -1959,18 +1992,18 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     resume_skip=unit_complete,
                 )
         for current_root, directories, files in os.walk(
-            checkpoint["target_path"], topdown=False
+            checkpoint.target_path, topdown=False
         ):
             if not files and not directories:
                 try:
                     os.rmdir(current_root)
                 except OSError:
                     pass
-        if checkpoint["parent_pending"]:
+        if checkpoint.parent_pending:
             _flush_parent_checkpoint(checkpoint, unit_complete=unit_complete)
         elif unit_complete:
             _queue_checkpoint_batch(
-                [], checkpoint["folder_name"], checkpoint,
+                [], checkpoint.folder_name, checkpoint,
                 unit_complete=True,
             )
 
@@ -2215,16 +2248,21 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             "uploaded" if item.unit_complete else "partial"
                         )
                         record["destination"] = destination
-                        large_children = set(record.get("large_children", []))
+                        child_destinations = set(
+                            record.get(
+                                "child_destinations",
+                                record.get("large_children", []),
+                            )
+                        )
                         destination_parts = destination.split("/")
                         if (
                             len(destination_parts) == 2
                             and destination_parts[0] == folder_name
                             and item.files
                         ):
-                            large_children.add(destination_parts[1])
-                        record["large_children"] = sorted(
-                            large_children, key=str.casefold
+                            child_destinations.add(destination_parts[1])
+                        record["child_destinations"] = sorted(
+                            child_destinations, key=str.casefold
                         )
                         record["fingerprint"] = source_fingerprints.get(
                             unit_key, source_fingerprint
@@ -2391,14 +2429,17 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         if backup and checkpoint is not None:
             try:
                 event_path = os.path.abspath(event.path)
-                target_root = os.path.abspath(checkpoint["target_path"])
+                target_root = os.path.abspath(checkpoint.target_path)
                 if os.path.commonpath((target_root, event_path)) != target_root:
                     raise ValueError("Hasil konversi berada di luar folder sumber.")
                 relative_source = os.path.relpath(
-                    event_path, checkpoint["target_path"]
+                    event_path, checkpoint.target_path
                 ).replace(os.sep, "/")
                 payload_path = event_path
-                if event.status == "completed":
+                prefer_recode = event.status == "completed" or (
+                    event.status == "skipped" and checkpoint.single_file
+                )
+                if prefer_recode:
                     stem, extension = os.path.splitext(event_path)
                     if event.stage == "video":
                         candidate = f"{stem}_recode.mp4"
@@ -2406,23 +2447,14 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         candidate = f"{stem}_recode{extension}"
                     if os.path.isfile(candidate):
                         payload_path = candidate
-                elif event.status == "skipped" and checkpoint.get("single_file"):
-                    stem, extension = os.path.splitext(event_path)
-                    candidate = (
-                        f"{stem}_recode.mp4"
-                        if event.stage == "video"
-                        else f"{stem}_recode{extension}"
-                    )
-                    if os.path.isfile(candidate):
-                        payload_path = candidate
                 if not os.path.isfile(payload_path) and event.status == "failed":
                     payload_path = ""
 
                 first_dir = relative_source.split("/", 1)[0]
                 child = first_dir if "/" in relative_source else None
-                with checkpoint["lock"]:
-                    if checkpoint.get("single_file"):
-                        checkpoint["terminal_paths"].add(relative_source)
+                with checkpoint.lock:
+                    if checkpoint.single_file:
+                        checkpoint.terminal_paths.add(relative_source)
                     if payload_path:
                         _store_checkpoint_payload(
                             checkpoint,
@@ -2432,11 +2464,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             source_rel=relative_source,
                         )
                     if child:
-                        checkpoint["child_done"][child] = (
-                            checkpoint["child_done"].get(child, 0) + 1
+                        checkpoint.child_done[child] = (
+                            checkpoint.child_done.get(child, 0) + 1
                         )
-                        expected = checkpoint["child_expected"].get(child, 0)
-                        if expected and checkpoint["child_done"][child] >= expected:
+                        expected = checkpoint.child_expected.get(child, 0)
+                        if expected and checkpoint.child_done[child] >= expected:
                             _finalize_checkpoint_child(checkpoint, child)
             except Exception as error:
                 backup_failed[0] = True
@@ -2453,12 +2485,13 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             detail = _format_active_detail(active_sub_state)
         with dashboard._lock:
             dashboard.active_files.pop(event.path, None)
-            if event.status == "completed":
-                dashboard.done += 1
-            elif event.status == "skipped":
-                dashboard.skipped += 1
-            elif event.status == "failed":
-                dashboard.failed += 1
+            counter_name = TERMINAL_STATUS_COUNTERS.get(event.status)
+            if counter_name:
+                setattr(
+                    dashboard,
+                    counter_name,
+                    getattr(dashboard, counter_name) + 1,
+                )
             if detail:
                 dashboard.active_folder_detail = detail
             processed = dashboard.done + dashboard.skipped + dashboard.failed
@@ -2502,30 +2535,26 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     if relative_dir != ".":
                         child = relative_dir.split(os.sep, 1)[0]
                         child_expected[child] = child_expected.get(child, 0) + total
-                checkpoint = {
-                    "lock": threading.Lock(),
-                    "unit_key": _source_unit_key(source_names),
-                    "source_names": source_names,
-                    "source_fingerprint": source_fingerprint,
-                    "target_path": target_path,
-                    "folder_name": folder_name,
-                    "children": {
+                checkpoint = ConversionCheckpoint(
+                    unit_key=_source_unit_key(source_names),
+                    source_names=source_names,
+                    source_fingerprint=source_fingerprint,
+                    target_path=target_path,
+                    folder_name=folder_name,
+                    children={
                         name: _new_checkpoint_child_state()
                         for name in os.listdir(target_path)
                         if os.path.isdir(os.path.join(target_path, name))
                         and not name.startswith(".")
                     },
-                    "child_expected": child_expected,
-                    "child_done": {},
-                    "parent_pending": [],
-                    "parent_bytes": 0,
-                    "parent_children": [],
-                    "all_source_paths": set(),
-                }
-                prior_record = saved_records.get(checkpoint["unit_key"], {})
-                for child in prior_record.get("large_children", []):
-                    if child in checkpoint["children"]:
-                        checkpoint["children"][child][
+                    child_expected=child_expected,
+                )
+                prior_record = saved_records.get(checkpoint.unit_key, {})
+                for child in prior_record.get(
+                    "child_destinations", prior_record.get("large_children", [])
+                ):
+                    if child in checkpoint.children:
+                        checkpoint.children[child][
                             "uses_child_destination"
                         ] = True
                 active_checkpoint[0] = checkpoint
@@ -2611,7 +2640,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 conversion_incomplete[0] = True
                                 print(f"Error gambar: {error}", file=sys.__stdout__, flush=True)
                 if backup:
-                    with checkpoint["lock"]:
+                    with checkpoint.lock:
                         _flush_checkpoint(
                             checkpoint,
                             unit_complete=(
@@ -2644,29 +2673,22 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 single_checkpoint = None
                 unit_conversion_incomplete = False
                 if backup:
-                    single_checkpoint = {
-                        "lock": threading.Lock(),
-                        "unit_key": _source_unit_key(source_names),
-                        "source_names": source_names,
-                        "source_fingerprint": source_fingerprint,
-                        "target_path": work_dir,
-                        "folder_name": "",
-                        "single_file": True,
-                        "terminal_paths": set(),
-                        "children": {},
-                        "parent_pending": [],
-                        "parent_bytes": 0,
-                        "parent_children": [],
-                        "all_source_paths": set(),
-                    }
+                    single_checkpoint = ConversionCheckpoint(
+                        unit_key=_source_unit_key(source_names),
+                        source_names=source_names,
+                        source_fingerprint=source_fingerprint,
+                        target_path=work_dir,
+                        folder_name="",
+                        single_file=True,
+                    )
                     active_checkpoint[0] = single_checkpoint
 
                 try:
                     if lower.endswith(convert.VIDEO_EXT):
                         if "recode" in os.path.basename(lower):
                             if single_checkpoint:
-                                with single_checkpoint["lock"]:
-                                    single_checkpoint["terminal_paths"].add(relative_source)
+                                with single_checkpoint.lock:
+                                    single_checkpoint.terminal_paths.add(relative_source)
                                     _store_checkpoint_payload(
                                         single_checkpoint,
                                         target_path,
@@ -2709,8 +2731,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                         progress_callback=_on_progress,
                                     )
                         elif single_checkpoint:
-                            with single_checkpoint["lock"]:
-                                single_checkpoint["terminal_paths"].add(relative_source)
+                            with single_checkpoint.lock:
+                                single_checkpoint.terminal_paths.add(relative_source)
                                 _store_checkpoint_payload(
                                     single_checkpoint,
                                     target_path,
@@ -2731,8 +2753,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     print(f"Error file: {error}", file=sys.__stdout__, flush=True)
 
                 if backup:
-                    with single_checkpoint["lock"]:
-                        terminal = relative_source in single_checkpoint["terminal_paths"]
+                    with single_checkpoint.lock:
+                        terminal = relative_source in single_checkpoint.terminal_paths
                         if not terminal and os.path.isfile(target_path):
                             _store_checkpoint_payload(
                                 single_checkpoint,
@@ -2775,7 +2797,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         )
         checkpoint = active_checkpoint[0]
         if backup and checkpoint is not None:
-            with checkpoint["lock"]:
+            with checkpoint.lock:
                 _flush_checkpoint(checkpoint, unit_complete=False)
             active_checkpoint[0] = None
         copy_thread.join()

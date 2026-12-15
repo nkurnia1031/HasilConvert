@@ -12,7 +12,7 @@ from handoff import (
 
 
 class EncryptedHandoffTests(unittest.TestCase):
-    def test_handoff_can_be_read_with_the_password_that_saved_it(self):
+    def test_catatan_handoff_can_be_read_with_its_password(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             record_path = Path(temporary_directory) / ".handoff" / "state.enc"
             state = {
@@ -30,7 +30,7 @@ class EncryptedHandoffTests(unittest.TestCase):
             self.assertEqual(load_handoff(record_path, "session secret"), state)
             self.assertNotIn(b"private-folder-name", record_path.read_bytes())
 
-    def test_wrong_password_does_not_rewrite_the_handoff(self):
+    def test_wrong_password_does_not_rewrite_catatan_handoff(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             record_path = Path(temporary_directory) / "state.enc"
             save_handoff(record_path, "right password", {"version": 1, "sources": {}})
@@ -54,7 +54,7 @@ class EncryptedHandoffTests(unittest.TestCase):
             with self.assertRaises(HandoffAuthenticationError):
                 load_handoff(record_path, "session secret")
 
-    def test_malformed_handoff_is_rejected(self):
+    def test_malformed_catatan_handoff_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             record_path = Path(temporary_directory) / "state.enc"
             record_path.write_text("not encrypted json", encoding="utf-8")
