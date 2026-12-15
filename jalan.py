@@ -2519,6 +2519,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             if task is None:
                 break
             kind, target_path, source_names, source_fingerprint = task
+            source_unit = SourceUnit(
+                key=_source_unit_key(source_names),
+                names=source_names,
+                fingerprint=source_fingerprint,
+            )
             if kind == "dir":
                 folder_name = os.path.basename(target_path)
                 _, _, directory_files = discover_media(target_path)
@@ -2546,11 +2551,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         child = relative_dir.split(os.sep, 1)[0]
                         child_expected[child] = child_expected.get(child, 0) + total
                 checkpoint = ConversionCheckpoint(
-                    source_unit=SourceUnit(
-                        key=_source_unit_key(source_names),
-                        names=source_names,
-                        fingerprint=source_fingerprint,
-                    ),
+                    source_unit=source_unit,
                     target_path=target_path,
                     folder_name=folder_name,
                     children={
@@ -2676,11 +2677,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 unit_conversion_incomplete = False
                 if backup:
                     single_checkpoint = ConversionCheckpoint(
-                        source_unit=SourceUnit(
-                            key=_source_unit_key(source_names),
-                            names=source_names,
-                            fingerprint=source_fingerprint,
-                        ),
+                        source_unit=source_unit,
                         target_path=work_dir,
                         folder_name="",
                         single_file=True,
