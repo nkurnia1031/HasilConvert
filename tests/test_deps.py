@@ -37,7 +37,7 @@ class IndependentDepsTests(unittest.TestCase):
             commands,
             [
                 ["sudo", "apt-get", "update"],
-                ["sudo", "apt-get", "install", "-y", "p7zip-full", "unar"],
+                ["sudo", "apt-get", "install", "-y", "p7zip-full"],
             ],
         )
 

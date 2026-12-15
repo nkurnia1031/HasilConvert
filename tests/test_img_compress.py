@@ -308,6 +308,24 @@ class ImageCompressTests(unittest.TestCase):
             )
         )
 
+    def test_pipeline_mode_keeps_each_recode_file_available_for_checkpointing(self):
+        album = self.root / "album"
+        source = album / "photo.jpg"
+        self._write_image(source, [[1800, 1200]])
+        events = []
+
+        status = img_compress.compress_images(
+            str(album), progress_callback=events.append, archive=False
+        )
+
+        self.assertEqual(status, 0)
+        self.assertTrue((album / "photo_recode.jpg").is_file())
+        self.assertFalse((album / "images.zip").exists())
+        self.assertTrue(
+            any(event.stage == "image" and event.status == "completed" for event in events)
+        )
+        self.assertFalse(any(event.stage == "zip" for event in events))
+
 
 if __name__ == "__main__":
     unittest.main()

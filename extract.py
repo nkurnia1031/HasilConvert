@@ -3,6 +3,8 @@ import re
 import shutil
 import argparse
 import subprocess
+from getpass import getpass
+from sevenzip import run_7z
 
 IS_WINDOWS = os.name == "nt"
 
@@ -16,7 +18,7 @@ def _with_sudo(cmd):
 
 
 def _ensure_dependencies():
-    required = ("7z", "unar")
+    required = ("7z",)
     missing = [tool for tool in required if not shutil.which(tool)]
     if not missing:
         return True
@@ -127,7 +129,9 @@ def get_extract_folder_name(filename):
 # =============================
 # RUN COMMAND
 # =============================
-def run_extract(cmd, folder, quiet=False):
+def run_extract(cmd, folder, quiet=False, password=None):
+    if cmd and cmd[0] == '7z':
+        return run_7z(cmd, cwd=folder, password=password, quiet=quiet).returncode == 0
     kwargs = {"cwd": folder}
     if quiet:
         kwargs["stdout"] = subprocess.DEVNULL
@@ -168,10 +172,15 @@ def try_extract_with_prompt(filepath, cmd_builder, default_password,
         if not quiet:
             print('=' * 60)
             print(f'[+] Extracting : {filename}')
-            print(f'[+] Password   : {password}')
+            print('[+] Password   : [entered]')
             print('-' * 60)
 
-        success = run_extract(cmd, folder, quiet=quiet)
+        success = run_extract(
+            cmd,
+            folder,
+            quiet=quiet,
+            password=password,
+        )
 
         if success:
             return True
@@ -192,7 +201,7 @@ def try_extract_with_prompt(filepath, cmd_builder, default_password,
                 # Pastikan password dari .pass tidak kosong dan belum pernah dicoba
                 if dot_password and dot_password not in tried:
                     if not quiet:
-                        print(f'[!] Menemukan file .pass, mencoba password: {dot_password}')
+                        print('[!] Menemukan file .pass, mencoba password tersebut')
                     password = dot_password
                     continue
             except Exception as e:
@@ -203,7 +212,7 @@ def try_extract_with_prompt(filepath, cmd_builder, default_password,
             return False
 
         # ===== USER INPUT =====
-        new_pass = input('[?] Masukkan password baru (kosong = skip): ').strip()
+        new_pass = getpass('[?] Masukkan password baru (kosong = skip): ').strip()
 
         if not new_pass:
             print('[!] Skip archive ini')
@@ -238,25 +247,13 @@ def extract_archive(filepath, password=None, interactive=True, quiet=False):
     extract_dir = os.path.join(folder, base_name)
     extract_dir_preexisting = os.path.isdir(extract_dir)
 
-    if lower.endswith(('.7z', '.7z.001', '.zip')):
-        def builder(p):
+    if lower.endswith(('.7z', '.7z.001', '.zip', '.rar')):
+        def builder(_password):
             return [
                 '7z', 'x',
-                f'-p{p}',
                 '-y',
                 filepath,
-                f'-o{extract_dir}'
-            ]
-
-    elif lower.endswith('.rar'):
-        def builder(p):
-            return [
-                'unar',
-                '-force-overwrite',
-                '-no-directory',
-                '-password', p,
-                '-output-directory', extract_dir,
-                filepath
+                f'-o{extract_dir}',
             ]
 
     else:
