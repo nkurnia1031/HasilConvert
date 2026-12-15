@@ -170,6 +170,8 @@ class ConversionCheckpoint:
     all_source_paths: set = field(default_factory=set)
     single_file: bool = False
     terminal_paths: set = field(default_factory=set)
+    moved_total_bytes: int = 0
+    moved_dir_bytes: dict = field(default_factory=dict)
     lock: object = field(default_factory=threading.Lock)
 
 
@@ -1753,6 +1755,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             extract_bytes = _folder_total_bytes(extracting_dir) if os.path.isdir(extracting_dir) else 0
             conv_dir = active_convert_dir[0]
             conv_bytes = _folder_total_bytes(conv_dir) if conv_dir and os.path.isdir(conv_dir) else 0
+            cp = active_checkpoint[0]
+            if conv_dir and cp is not None and not cp.single_file:
+                conv_bytes += cp.moved_total_bytes
             with dashboard._lock:
                 dashboard.live_staging_bytes = staging_bytes
                 dashboard.live_extract_bytes = extract_bytes
@@ -1875,7 +1880,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         if os.path.exists(target):
             return
         size_bytes = os.path.getsize(source_path)
+        source_dir_key = os.path.normcase(os.path.dirname(os.path.abspath(source_path)))
         shutil.move(source_path, target)
+        checkpoint.moved_total_bytes += size_bytes
+        checkpoint.moved_dir_bytes[source_dir_key] = (
+            checkpoint.moved_dir_bytes.get(source_dir_key, 0) + size_bytes
+        )
         entry = {
             "archive_rel": archive_rel,
             "source_path": source_rel,
@@ -2390,7 +2400,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         cur_key = state["current_dir_key"]
         cur_idx = state["dir_index"].get(cur_key, 0) if cur_key else 0
         sub_before = state["sub_before_bytes"]
-        sub_after = _folder_total_bytes(state["target_path"])
+        cp = active_checkpoint[0]
+        moved_total = cp.moved_total_bytes if (cp is not None and not cp.single_file) else 0
+        sub_after = _folder_total_bytes(state["target_path"]) + moved_total
         sub_pct = ((sub_before - sub_after) / sub_before * 100) if sub_before > 0 else 0.0
         lines = [
             state["folder_name"],
@@ -2402,7 +2414,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             dir_done = state["dir_done"].get(cur_key, 0)
             dir_total = state["dir_totals"][cur_key]
             dir_before = state["dir_before_bytes"].get(cur_key, 0)
-            dir_after = _dir_direct_bytes(state["dir_paths"][cur_key])
+            moved_dir = cp.moved_dir_bytes.get(cur_key, 0) if (cp is not None and not cp.single_file) else 0
+            dir_after = _dir_direct_bytes(state["dir_paths"][cur_key]) + moved_dir
             dir_pct = ((dir_before - dir_after) / dir_before * 100) if dir_before > 0 else 0.0
             lines.extend([
                 f"folder {cur_idx}/{total_dirs}",
@@ -2632,7 +2645,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                     image_compressor(
                                         target_path,
                                         progress_callback=_on_progress,
-                                        archive=False,
+                                        archive=not backup,
                                     )
                                 else:
                                     image_compressor(target_path, progress_callback=_on_progress)
@@ -2650,10 +2663,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 not interrupted[0] and not unit_conversion_incomplete[0]
                             ),
                         )
+                moved_after = checkpoint.moved_total_bytes if backup else 0
                 active_checkpoint[0] = None
                 active_convert_dir[0] = None
                 active_sub_state = None
-                item_after = _folder_total_bytes(target_path)
+                item_after = _folder_total_bytes(target_path) + moved_after
                 grand_after += item_after
                 with dashboard._lock:
                     dashboard.folders_done += 1
@@ -2771,7 +2785,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         )
                     active_checkpoint[0] = None
 
-                grand_after += _entry_size_bytes(target_path)
+                grand_after += _entry_size_bytes(target_path) + (
+                    single_checkpoint.moved_total_bytes
+                    if (backup and single_checkpoint is not None)
+                    else 0
+                )
                 with dashboard._lock:
                     dashboard.after_bytes = grand_after
                 dashboard.refresh(force=True)
@@ -2896,7 +2914,7 @@ def main():
         source_dir = positional[0] if len(positional) >= 1 else "/content/drive/MyDrive/backup/colab_belum"
         work_dir = positional[1] if len(positional) >= 2 else "/content/colab_belum"
         password = _read_path_password(work_dir, extra_dirs=(source_dir,))
-        if not password:
+        if backup and not password:
             password = getpass("Masukkan password untuk arsip dan catatan handoff: ").strip()
         run_colab_pipeline(
             source_dir,

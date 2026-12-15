@@ -1496,7 +1496,7 @@ class JalanTests(unittest.TestCase):
             self.assertEqual([item.name for item in source_dir.iterdir()], [".handoff"])
             log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
             self.assertIn("[convert] Adventures (0 folder, 1 file, 7 B): mulai", log_content)
-            self.assertIn("[convert] Adventures: selesai (7 B -> 0 B)", log_content)
+            self.assertIn("[convert] Adventures: selesai (7 B -> 7 B)", log_content)
             self.assertIn("[upload] Adventures: mulai grouping, 7z & upload (7 B)", log_content)
 
     def test_run_colab_pipeline_logs_detailed_subfolder_and_inner_folder_progress(self):
@@ -1562,7 +1562,8 @@ class JalanTests(unittest.TestCase):
             self.assertIn("size_total: 300 B ->", log_content)
             self.assertIn("folder 1/2", log_content)
             self.assertIn("files: 1/1", log_content)
-            self.assertIn("size: 100 B -> 0 B (hemat 100.0%)", log_content)
+            self.assertIn("size: 100 B -> 50 B (hemat 50.0%)", log_content)
+            self.assertIn("Total penghematan: 300 B -> 150 B (hemat 50.0%)", log_content)
 
 
 if __name__ == "__main__":
