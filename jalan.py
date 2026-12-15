@@ -136,14 +136,19 @@ class CheckpointFile:
     resume_skip: bool
 
 
+@dataclass(frozen=True)
+class SourceUnit:
+    key: str
+    names: tuple
+    fingerprint: object
+
+
 @dataclass
 class CheckpointBatch:
     upload_path: str
     job_dir: str
     folder_name: str
-    source_names: tuple
-    source_fingerprint: object
-    unit_key: str
+    source_unit: SourceUnit
     destination: str
     files: list
     complete_children: list
@@ -153,9 +158,7 @@ class CheckpointBatch:
 
 @dataclass
 class ConversionCheckpoint:
-    unit_key: str
-    source_names: tuple
-    source_fingerprint: object
+    source_unit: SourceUnit
     target_path: str
     folder_name: str
     children: dict = field(default_factory=dict)
@@ -1711,6 +1714,15 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     active_checkpoint = [None]
     interrupted = [False]
     conversion_incomplete = [False]
+
+    def _mark_interrupted():
+        interrupted[0] = True
+        print(
+            "Proses dihentikan; menyimpan checkpoint yang sudah siap.",
+            file=sys.__stdout__,
+            flush=True,
+        )
+
     pending_root = os.path.join(uploading_dir, ".pending")
     if backup:
         os.makedirs(pending_root, exist_ok=True)
@@ -1816,9 +1828,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 upload_path=upload_path,
                 job_dir=job_dir,
                 folder_name=checkpoint.folder_name,
-                source_names=checkpoint.source_names,
-                source_fingerprint=checkpoint.source_fingerprint,
-                unit_key=checkpoint.unit_key,
+                source_unit=checkpoint.source_unit,
                 destination=destination,
                 files=files,
                 complete_children=list(complete_children),
@@ -2185,9 +2195,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             upload_path = item.upload_path
             job_dir = item.job_dir
             folder_name = item.folder_name
-            src_names = tuple(item.source_names)
-            source_fingerprint = item.source_fingerprint
-            unit_key = item.unit_key
+            src_names = tuple(item.source_unit.names)
+            source_fingerprint = item.source_unit.fingerprint
+            unit_key = item.source_unit.key
             destination = item.destination
             upload_bytes = _folder_total_bytes(upload_path)
             with dashboard._lock:
@@ -2536,9 +2546,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         child = relative_dir.split(os.sep, 1)[0]
                         child_expected[child] = child_expected.get(child, 0) + total
                 checkpoint = ConversionCheckpoint(
-                    unit_key=_source_unit_key(source_names),
-                    source_names=source_names,
-                    source_fingerprint=source_fingerprint,
+                    source_unit=SourceUnit(
+                        key=_source_unit_key(source_names),
+                        names=source_names,
+                        fingerprint=source_fingerprint,
+                    ),
                     target_path=target_path,
                     folder_name=folder_name,
                     children={
@@ -2549,7 +2561,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     },
                     child_expected=child_expected,
                 )
-                prior_record = saved_records.get(checkpoint.unit_key, {})
+                prior_record = saved_records.get(checkpoint.source_unit.key, {})
                 for child in prior_record.get(
                     "child_destinations", prior_record.get("large_children", [])
                 ):
@@ -2608,12 +2620,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 progress_callback=_on_progress,
                             )
                         except KeyboardInterrupt:
-                            interrupted[0] = True
-                            print(
-                                "Proses dihentikan; menyimpan checkpoint yang sudah siap.",
-                                file=sys.__stdout__,
-                                flush=True,
-                            )
+                            _mark_interrupted()
                         except Exception as error:
                             unit_conversion_incomplete[0] = True
                             conversion_incomplete[0] = True
@@ -2629,12 +2636,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 else:
                                     image_compressor(target_path, progress_callback=_on_progress)
                             except KeyboardInterrupt:
-                                interrupted[0] = True
-                                print(
-                                    "Proses dihentikan; menyimpan checkpoint yang sudah siap.",
-                                    file=sys.__stdout__,
-                                    flush=True,
-                                )
+                                _mark_interrupted()
                             except Exception as error:
                                 unit_conversion_incomplete[0] = True
                                 conversion_incomplete[0] = True
@@ -2674,9 +2676,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 unit_conversion_incomplete = False
                 if backup:
                     single_checkpoint = ConversionCheckpoint(
-                        unit_key=_source_unit_key(source_names),
-                        source_names=source_names,
-                        source_fingerprint=source_fingerprint,
+                        source_unit=SourceUnit(
+                            key=_source_unit_key(source_names),
+                            names=source_names,
+                            fingerprint=source_fingerprint,
+                        ),
                         target_path=work_dir,
                         folder_name="",
                         single_file=True,
@@ -2741,12 +2745,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                     source_rel=relative_source,
                                 )
                 except KeyboardInterrupt:
-                    interrupted[0] = True
-                    print(
-                        "Proses dihentikan; menyimpan checkpoint yang sudah siap.",
-                        file=sys.__stdout__,
-                        flush=True,
-                    )
+                    _mark_interrupted()
                 except Exception as error:
                     unit_conversion_incomplete = True
                     conversion_incomplete[0] = True
@@ -2789,12 +2788,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             backup_queue.put(None)
             backup_thread.join()
     except KeyboardInterrupt:
-        interrupted[0] = True
-        print(
-            "Proses dihentikan; menyimpan checkpoint yang sudah siap.",
-            file=sys.__stdout__,
-            flush=True,
-        )
+        _mark_interrupted()
         checkpoint = active_checkpoint[0]
         if backup and checkpoint is not None:
             with checkpoint.lock:
