@@ -154,6 +154,8 @@ class CheckpointBatch:
     complete_children: list
     unit_complete: bool
     completed_child_paths: dict
+    completed_source_units: dict = field(default_factory=dict)
+    partial_source_unit: object = None
 
 
 @dataclass
@@ -164,9 +166,11 @@ class ConversionCheckpoint:
     children: dict = field(default_factory=dict)
     child_expected: dict = field(default_factory=dict)
     child_done: dict = field(default_factory=dict)
+    child_source_units: dict = field(default_factory=dict)
     parent_pending: list = field(default_factory=list)
     parent_bytes: int = 0
     parent_children: list = field(default_factory=list)
+    parent_source_units: dict = field(default_factory=dict)
     all_source_paths: set = field(default_factory=set)
     single_file: bool = False
     terminal_paths: set = field(default_factory=set)
@@ -897,7 +901,7 @@ def _source_fingerprint(source_dir, source_names):
         return True
 
     for name in sorted(source_names, key=lambda item: item.casefold()):
-        source_path = os.path.join(source_dir, name)
+        source_path = os.path.join(source_dir, *name.split("/"))
         if os.path.isdir(source_path):
             if not append_stat(source_path, name, "directory"):
                 return None
@@ -1391,7 +1395,28 @@ def _group_source_entries(source_dir):
             continue
         full_path = os.path.join(source_dir, name)
         if os.path.isdir(full_path):
-            units.append(("dir", [name]))
+            sub_dirs = []
+            sub_grouped = {}
+            has_archives = False
+            for sub_name in sorted(os.listdir(full_path)):
+                if sub_name.startswith("."):
+                    continue
+                sub_path = os.path.join(full_path, sub_name)
+                rel_name = f"{name}/{sub_name}"
+                if os.path.isdir(sub_path):
+                    sub_dirs.append(rel_name)
+                elif os.path.isfile(sub_path):
+                    kind, key = _archive_group_key(sub_name)
+                    if kind == "archive":
+                        has_archives = True
+                    sub_grouped.setdefault((kind, key), []).append(rel_name)
+            if has_archives:
+                for rel_dir in sub_dirs:
+                    units.append(("dir", [rel_dir]))
+                for (kind, _), rel_names in sub_grouped.items():
+                    units.append((kind, sorted(rel_names)))
+            else:
+                units.append(("dir", [name]))
         elif os.path.isfile(full_path):
             kind, key = _archive_group_key(name)
             grouped_files.setdefault((kind, key), []).append(name)
@@ -1435,7 +1460,9 @@ class ColabLiveDisplay:
         self.live_extract_bytes = 0
         self.folders_discovered = 0
         self.folders_done = 0
+        self.groups_created = 0
         self.upload_done = 0
+        self.upload_parts = 0
         self.upload_active = 0
         self.files_discovered = 0
         self.videos_discovered = 0
@@ -1518,9 +1545,10 @@ class ColabLiveDisplay:
         active_count = len(self.active_files)
         active_label = f" · aktif {active_count}" if active_count else ""
 
+        upload_denom = max(self.groups_created, self.upload_done, self.folders_discovered)
         upload_pct = (
-            min(100.0, self.upload_done / self.folders_discovered * 100)
-            if self.folders_discovered
+            min(100.0, self.upload_done / upload_denom * 100)
+            if upload_denom
             else 0.0
         )
         upload_active_label = f" · aktif {self.upload_active}" if self.upload_active else ""
@@ -1552,7 +1580,7 @@ class ColabLiveDisplay:
             f"(folder {self.folders_done}/{self.folders_discovered}{active_label}) · {file_pct:.0f}%</span></div>"
             f"{self._bar(file_pct, '#10b981')}</div>"
             f"<div><div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
-            f"<span>7z &amp; Upload</span><span>{self.upload_done}/{self.folders_discovered} folder"
+            f"<span>Grouping, 7z &amp; Upload</span><span>{self.upload_done} upload · {self.groups_created} grup"
             f"{upload_active_label} · {upload_pct:.0f}%</span></div>"
             f"{self._bar(upload_pct, '#f59e0b')}</div>"
             "</div>"
@@ -1582,9 +1610,29 @@ class ColabLiveDisplay:
             f"Extract {self.extract_done}/{self.total_units} | "
             f"Media {processed}/{self.files_discovered} "
             f"(done:{self.done} skip:{self.skipped} fail:{self.failed} aktif:{len(self.active_files)}) | "
-            f"Upload {self.upload_done}/{self.folders_discovered}{folder_part} | "
+            f"Grouping {self.groups_created} grup | "
+            f"Upload {self.upload_done} ({self.upload_parts} arsip){folder_part} | "
             f"Ukuran {_format_size(self.before_bytes)} -> {_format_size(current_after)} ({saved_pct:.1f}%)"
             f"{detail_part}"
+        )
+
+    def render_final_summary(self, grand_before, grand_after):
+        processed = self.done + self.skipped + self.failed
+        saved_pct = (
+            (grand_before - grand_after) / grand_before * 100
+            if grand_before > 0
+            else 0.0
+        )
+        return "\n".join(
+            [
+                f"[{self._elapsed_str()}] Ringkasan akhir:",
+                f"- Copy Drive   : {self.copy_done}/{self.total_units} item ({_format_size(self.copy_bytes)})",
+                f"- Extract      : {self.extract_done}/{self.total_units} item",
+                f"- Convert      : {processed}/{self.files_discovered} file (done:{self.done} skip:{self.skipped} fail:{self.failed})",
+                f"- Grouping 7z  : {self.groups_created} grup",
+                f"- Upload Drive : {self.upload_done} grup ({self.upload_parts} file arsip)",
+                f"- Penghematan  : {_format_size(grand_before)} -> {_format_size(grand_after)} (hemat {saved_pct:.1f}%)",
+            ]
         )
 
     def _write_log_line(self, now, force=False, text_line=None):
@@ -1738,15 +1786,26 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     flush=True,
                 )
                 return False
+        parent_dirs = set()
         for name in names:
             if name in cleaned_source_names:
                 continue
-            item_path = os.path.join(source_dir, name)
+            item_path = os.path.join(source_dir, *name.split("/"))
             if os.path.isdir(item_path):
                 shutil.rmtree(item_path)
             elif os.path.exists(item_path):
                 os.remove(item_path)
             cleaned_source_names.add(name)
+            if "/" in name:
+                parent_dirs.add(name.split("/", 1)[0])
+        for parent_name in sorted(parent_dirs):
+            parent_path = os.path.join(source_dir, parent_name)
+            if os.path.isdir(parent_path):
+                try:
+                    if not os.listdir(parent_path):
+                        os.rmdir(parent_path)
+                except OSError:
+                    pass
         return True
 
     def _ticker_worker():
@@ -1772,27 +1831,34 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         record = saved_records.get(_source_unit_key(source_names))
         if not record or record.get("status") != "partial":
             return
+        target_name = os.path.basename(target_path)
+        target_root = os.path.realpath(target_path)
         for relative_path, file_record in record.get("files", {}).items():
             if not file_record.get("resume_skip"):
                 continue
             parts = relative_path.replace("\\", "/").split("/")
             if any(part in ("", ".", "..") for part in parts):
                 continue
-            file_path = os.path.realpath(os.path.join(target_path, *parts))
-            target_root = os.path.realpath(target_path)
-            try:
-                if os.path.commonpath((target_root, file_path)) != target_root:
-                    continue
-            except ValueError:
-                continue
-            if os.path.isfile(file_path):
+            candidates = [parts]
+            if len(parts) > 1 and parts[0] == target_name:
+                candidates.append(parts[1:])
+            for candidate_parts in candidates:
+                file_path = os.path.realpath(os.path.join(target_path, *candidate_parts))
                 try:
-                    os.remove(file_path)
-                except OSError:
-                    pass
+                    if os.path.commonpath((target_root, file_path)) != target_root:
+                        continue
+                except ValueError:
+                    continue
+                if os.path.isfile(file_path):
+                    try:
+                        os.remove(file_path)
+                    except OSError:
+                        pass
+                    break
 
     def _queue_checkpoint_batch(entries, destination, checkpoint,
-                                complete_children=(), unit_complete=False):
+                                complete_children=(), unit_complete=False,
+                                completed_source_units=None):
         entries = list(entries)
         checkpoint_serial[0] += 1
         job_id = f"checkpoint_{checkpoint_serial[0]:06d}"
@@ -1805,6 +1871,15 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             child: checkpoint.children.get(child, {}).get("all_paths", [])
             for child in complete_children
         }
+        resolved_source_units = dict(completed_source_units or {})
+        for child in complete_children:
+            if child in checkpoint.child_source_units:
+                resolved_source_units[child] = checkpoint.child_source_units[child]
+        partial_source_unit = (
+            checkpoint.child_source_units.get(destination_child)
+            if destination_child and not complete_children
+            else None
+        )
         for entry in entries:
             archive_rel = entry["archive_rel"]
             pack_rel = archive_rel
@@ -1839,11 +1914,18 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 complete_children=list(complete_children),
                 unit_complete=unit_complete,
                 completed_child_paths=completed_child_paths,
+                completed_source_units=resolved_source_units,
+                partial_source_unit=partial_source_unit,
             )
         )
 
     def _flush_parent_checkpoint(checkpoint, unit_complete=False):
-        if not checkpoint.parent_pending and not unit_complete:
+        if (
+            not checkpoint.parent_pending
+            and not checkpoint.parent_children
+            and not checkpoint.parent_source_units
+            and not unit_complete
+        ):
             return
         _queue_checkpoint_batch(
             checkpoint.parent_pending,
@@ -1851,10 +1933,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             checkpoint,
             complete_children=checkpoint.parent_children,
             unit_complete=unit_complete,
+            completed_source_units=checkpoint.parent_source_units,
         )
         checkpoint.parent_pending = []
         checkpoint.parent_bytes = 0
         checkpoint.parent_children = []
+        checkpoint.parent_source_units = {}
 
     def _store_checkpoint_payload(checkpoint, source_path, status,
                                   resume_skip=True, source_rel=None):
@@ -2075,8 +2159,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 staged_paths = []
                 unit_bytes = 0
                 for name in names:
-                    src_item = os.path.join(source_dir, name)
-                    stg_item = os.path.join(staging_dir, name)
+                    src_item = os.path.join(source_dir, *name.split("/"))
+                    stg_item = os.path.join(staging_dir, *name.split("/"))
+                    os.makedirs(os.path.dirname(stg_item), exist_ok=True)
                     if os.path.isdir(src_item):
                         if os.path.exists(stg_item):
                             shutil.rmtree(stg_item)
@@ -2088,7 +2173,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
                 ready_paths = []
                 for name, stg_item in staged_paths:
-                    dst_item = os.path.join(work_dir, name)
+                    dst_item = os.path.join(work_dir, *name.split("/"))
+                    os.makedirs(os.path.dirname(dst_item), exist_ok=True)
                     if os.path.isdir(stg_item):
                         _merge_move_dir(stg_item, dst_item)
                     else:
@@ -2118,6 +2204,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 if item is None:
                     break
                 idx, kind, ready_paths, source_names = item
+                parent_folder = (
+                    source_names[0].split("/", 1)[0]
+                    if (source_names and "/" in source_names[0])
+                    else None
+                )
                 try:
                     if kind == "archive":
                         job_dir = os.path.join(extracting_dir, f"job_{idx}")
@@ -2143,7 +2234,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             )
                             extracted_src = os.path.join(job_dir, base_name)
                             if ok and os.path.isdir(extracted_src):
-                                target_dir = os.path.join(work_dir, base_name)
+                                target_dir = (
+                                    os.path.join(work_dir, parent_folder, base_name)
+                                    if parent_folder
+                                    else os.path.join(work_dir, base_name)
+                                )
+                                os.makedirs(os.path.dirname(target_dir), exist_ok=True)
                                 _merge_move_dir(extracted_src, target_dir)
                                 shutil.rmtree(job_dir, ignore_errors=True)
                                 with dashboard._lock:
@@ -2156,9 +2252,15 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 continue
 
                         # Fallback: kembalikan file ke work_dir jika gagal extract
+                        fallback_root = (
+                            os.path.join(work_dir, parent_folder)
+                            if parent_folder
+                            else work_dir
+                        )
+                        os.makedirs(fallback_root, exist_ok=True)
                         for mp in moved_paths:
                             if os.path.exists(mp):
-                                shutil.move(mp, os.path.join(work_dir, os.path.basename(mp)))
+                                shutil.move(mp, os.path.join(fallback_root, os.path.basename(mp)))
                         shutil.rmtree(job_dir, ignore_errors=True)
                         with dashboard._lock:
                             dashboard.extract_done += 1
@@ -2190,7 +2292,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             dashboard.live_extract_bytes = 0
                         dashboard.refresh()
                         for p in ready_paths:
-                            _enqueue_convert("file", p, source_names=(os.path.basename(p),))
+                            file_source_names = (
+                                source_names
+                                if len(ready_paths) == 1 and source_names
+                                else (os.path.basename(p),)
+                            )
+                            _enqueue_convert("file", p, source_names=file_source_names)
                 except Exception as error:
                     extract_errors.append(error)
         finally:
@@ -2241,29 +2348,82 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 else:
                     archive_parts = []
                     folder_ok = bool(
-                        item.complete_children or item.unit_complete
+                        item.complete_children
+                        or item.completed_source_units
+                        or item.unit_complete
                     )
                 if item.unit_complete and backup_failed[0]:
                     folder_ok = False
 
-                if folder_ok and src_names and (
+                if folder_ok and item.completed_source_units:
+                    with handoff_lock:
+                        for child_unit in item.completed_source_units.values():
+                            c_key = child_unit.key
+                            c_names = tuple(child_unit.names)
+                            c_fp = source_fingerprints.get(c_key, child_unit.fingerprint)
+                            c_record = handoff_state["sources"].setdefault(
+                                c_key,
+                                {
+                                    "source_names": list(c_names),
+                                    "fingerprint": c_fp,
+                                    "status": "uploaded",
+                                    "destination": destination,
+                                    "archive_parts": [],
+                                    "files": {},
+                                },
+                            )
+                            c_record["source_names"] = list(c_names)
+                            c_record["fingerprint"] = c_fp
+                            c_record["status"] = "uploaded"
+                            c_record["destination"] = destination
+                            known_parts = {
+                                part.get("path")
+                                for part in c_record.get("archive_parts", [])
+                                if isinstance(part, dict)
+                            }
+                            for part in archive_parts:
+                                if part["path"] not in known_parts:
+                                    c_record["archive_parts"].append(part)
+                                    known_parts.add(part["path"])
+                            if c_record["archive_parts"] and not _verified_archive_parts(
+                                c_record["archive_parts"], backup_root
+                            ):
+                                folder_ok = False
+                        if folder_ok:
+                            try:
+                                save_handoff(handoff_path, password, handoff_state)
+                                if cleanup_source and not copy_errors:
+                                    for child_unit in item.completed_source_units.values():
+                                        c_fp = source_fingerprints.get(
+                                            child_unit.key, child_unit.fingerprint
+                                        )
+                                        if c_fp:
+                                            _cleanup_source_names(child_unit.names, c_fp)
+                            except HandoffError as error:
+                                backup_errors.append(error)
+                                folder_ok = False
+                elif folder_ok and src_names and (
                     archive_parts
                     or item.complete_children
                     or item.unit_complete
                 ):
+                    target_unit = item.partial_source_unit or item.source_unit
+                    t_key = target_unit.key
+                    t_names = tuple(target_unit.names)
+                    t_fp = target_unit.fingerprint
                     with handoff_lock:
                         record = handoff_state["sources"].setdefault(
-                            unit_key,
+                            t_key,
                             {
-                                "source_names": list(src_names),
-                                "fingerprint": source_fingerprint,
+                                "source_names": list(t_names),
+                                "fingerprint": t_fp,
                                 "status": "partial",
                                 "destination": destination,
                                 "archive_parts": [],
                                 "files": {},
                             },
                         )
-                        record["source_names"] = list(src_names)
+                        record["source_names"] = list(t_names)
                         record["status"] = (
                             "uploaded" if item.unit_complete else "partial"
                         )
@@ -2285,7 +2445,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             child_destinations, key=str.casefold
                         )
                         record["fingerprint"] = source_fingerprints.get(
-                            unit_key, source_fingerprint
+                            t_key, t_fp
                         )
                         if not isinstance(record.get("files"), dict):
                             record["files"] = {}
@@ -2310,8 +2470,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             backup_errors.append(error)
                             folder_ok = False
 
-                        if folder_ok and cleanup_source and len(src_names) == 1:
-                            source_unit_path = os.path.join(source_dir, src_names[0])
+                        if folder_ok and cleanup_source and len(t_names) == 1:
+                            source_unit_path = os.path.join(source_dir, *t_names[0].split("/"))
                             if os.path.isdir(source_unit_path):
                                 for child in item.complete_children:
                                     child_paths = item.completed_child_paths.get(child, [])
@@ -2328,11 +2488,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                     if os.path.isdir(child_path):
                                         shutil.rmtree(child_path)
                                 current_fingerprint = _source_fingerprint(
-                                    source_dir, src_names
+                                    source_dir, t_names
                                 )
                                 if current_fingerprint:
                                     record["fingerprint"] = current_fingerprint
-                                    source_fingerprints[unit_key] = current_fingerprint
+                                    source_fingerprints[t_key] = current_fingerprint
                                     try:
                                         save_handoff(handoff_path, password, handoff_state)
                                     except HandoffError as error:
@@ -2341,7 +2501,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
                         if folder_ok and item.unit_complete:
                             current_fingerprint = source_fingerprints.get(
-                                unit_key, source_fingerprint
+                                t_key, t_fp
                             )
                             record["fingerprint"] = current_fingerprint
                             record["status"] = "uploaded"
@@ -2353,17 +2513,25 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 if folder_ok:
                                     save_handoff(handoff_path, password, handoff_state)
                                     if cleanup_source and not copy_errors and current_fingerprint:
-                                        _cleanup_source_names(src_names, current_fingerprint)
+                                        _cleanup_source_names(t_names, current_fingerprint)
                             except HandoffError as error:
                                 backup_errors.append(error)
                                 folder_ok = False
 
                 if folder_ok:
                     with dashboard._lock:
-                        dashboard.upload_done += 1
+                        if group_names:
+                            dashboard.groups_created += len(group_names)
+                            dashboard.upload_done += len(group_names)
+                            dashboard.upload_parts += len(archive_parts)
                     dashboard.refresh(
                         force=True,
-                        text_line=f"[upload] {destination}: selesai",
+                        text_line=(
+                            f"[upload] {destination}: selesai "
+                            f"({len(group_names)} grup, {len(archive_parts)} arsip)"
+                            if group_names
+                            else f"[upload] {destination}: selesai"
+                        ),
                     )
                 else:
                     backup_failed[0] = True
@@ -2401,7 +2569,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         cur_idx = state["dir_index"].get(cur_key, 0) if cur_key else 0
         sub_before = state["sub_before_bytes"]
         cp = active_checkpoint[0]
-        moved_total = cp.moved_total_bytes if (cp is not None and not cp.single_file) else 0
+        moved_total = (
+            max(0, cp.moved_total_bytes - state.get("sub_moved_before", 0))
+            if (cp is not None and not cp.single_file)
+            else 0
+        )
         sub_after = _folder_total_bytes(state["target_path"]) + moved_total
         sub_pct = ((sub_before - sub_after) / sub_before * 100) if sub_before > 0 else 0.0
         lines = [
@@ -2526,6 +2698,31 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             text_line=detail or f"proses {processed}/{total_files} skipped:{skipped} done:{done}",
         )
 
+    parent_checkpoints = {}
+    parent_unit_counts = {}
+    for _, names in units:
+        if names and "/" in names[0]:
+            parent_name = names[0].split("/", 1)[0]
+            if _source_unit_key(names) not in saved_units:
+                parent_unit_counts[parent_name] = parent_unit_counts.get(parent_name, 0) + 1
+
+    def _get_or_create_parent_checkpoint(parent_name, unit):
+        cp = parent_checkpoints.get(parent_name)
+        if cp is None:
+            cp = ConversionCheckpoint(
+                source_unit=unit,
+                target_path=os.path.join(work_dir, parent_name),
+                folder_name=parent_name,
+            )
+            parent_checkpoints[parent_name] = cp
+        return cp
+
+    def _flush_remaining_parent_checkpoints():
+        for parent_name in list(parent_checkpoints):
+            cp = parent_checkpoints.pop(parent_name)
+            with cp.lock:
+                _flush_parent_checkpoint(cp, unit_complete=False)
+
     try:
         while True:
             task = convert_queue.get()
@@ -2536,6 +2733,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 key=_source_unit_key(source_names),
                 names=source_names,
                 fingerprint=source_fingerprint,
+            )
+            parent_folder = (
+                source_names[0].split("/", 1)[0]
+                if (source_names and "/" in source_names[0])
+                else None
             )
             if kind == "dir":
                 folder_name = os.path.basename(target_path)
@@ -2556,42 +2758,58 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     dir_before_bytes[key] = _dir_direct_bytes(d)
                     dir_paths[key] = d
 
-                child_expected = {}
-                for directory_key, total in dir_totals.items():
-                    directory_path = dir_paths[directory_key]
-                    relative_dir = os.path.relpath(directory_path, target_path)
-                    if relative_dir != ".":
-                        child = relative_dir.split(os.sep, 1)[0]
-                        child_expected[child] = child_expected.get(child, 0) + total
-                checkpoint = ConversionCheckpoint(
-                    source_unit=source_unit,
-                    target_path=target_path,
-                    folder_name=folder_name,
-                    children={
-                        name: _new_checkpoint_child_state()
-                        for name in os.listdir(target_path)
-                        if os.path.isdir(os.path.join(target_path, name))
-                        and not name.startswith(".")
-                    },
-                    child_expected=child_expected,
-                )
-                prior_record = saved_records.get(checkpoint.source_unit.key, {})
-                for child in prior_record.get(
-                    "child_destinations", prior_record.get("large_children", [])
-                ):
-                    if child in checkpoint.children:
-                        checkpoint.children[child][
-                            "uses_child_destination"
-                        ] = True
+                if parent_folder:
+                    checkpoint = _get_or_create_parent_checkpoint(parent_folder, source_unit)
+                    with checkpoint.lock:
+                        child_state = checkpoint.children.setdefault(
+                            folder_name, _new_checkpoint_child_state()
+                        )
+                        checkpoint.child_expected[folder_name] = sum(dir_totals.values())
+                        checkpoint.child_source_units[folder_name] = source_unit
+                        prior_record = saved_records.get(source_unit.key, {})
+                        if folder_name in prior_record.get(
+                            "child_destinations", prior_record.get("large_children", [])
+                        ):
+                            child_state["uses_child_destination"] = True
+                else:
+                    child_expected = {}
+                    for directory_key, total in dir_totals.items():
+                        directory_path = dir_paths[directory_key]
+                        relative_dir = os.path.relpath(directory_path, target_path)
+                        if relative_dir != ".":
+                            child = relative_dir.split(os.sep, 1)[0]
+                            child_expected[child] = child_expected.get(child, 0) + total
+                    checkpoint = ConversionCheckpoint(
+                        source_unit=source_unit,
+                        target_path=target_path,
+                        folder_name=folder_name,
+                        children={
+                            name: _new_checkpoint_child_state()
+                            for name in os.listdir(target_path)
+                            if os.path.isdir(os.path.join(target_path, name))
+                            and not name.startswith(".")
+                        },
+                        child_expected=child_expected,
+                    )
+                    prior_record = saved_records.get(checkpoint.source_unit.key, {})
+                    for child in prior_record.get(
+                        "child_destinations", prior_record.get("large_children", [])
+                    ):
+                        if child in checkpoint.children:
+                            checkpoint.children[child][
+                                "uses_child_destination"
+                            ] = True
                 active_checkpoint[0] = checkpoint
+                moved_before = checkpoint.moved_total_bytes if backup else 0
 
                 sub_folders = max(0, len(directory_files) - 1)
                 total_files = sum(dir_totals.values())
                 item_before = _folder_total_bytes(target_path)
                 grand_before += item_before
                 active_convert_dir[0] = target_path
+                display_name = f"{parent_folder}/{folder_name}" if parent_folder else folder_name
                 active_sub_state = {
-                    "folder_name": folder_name,
+                    "folder_name": display_name,
                     "target_path": target_path,
                     "total_dirs": len(media_dirs),
                     "dir_index": dir_index,
@@ -2602,6 +2820,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     "sub_total_files": total_files,
                     "sub_done": 0,
                     "sub_before_bytes": item_before,
+                    "sub_moved_before": moved_before,
                     "current_dir_key": (
                         os.path.normcase(os.path.abspath(media_dirs[0]))
                         if media_dirs
@@ -2609,7 +2828,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     ),
                 }
                 folder_info = (
-                    f"{folder_name} ({sub_folders} folder, {total_files} file, {_format_size(item_before)})"
+                    f"{display_name} ({sub_folders} folder, {total_files} file, {_format_size(item_before)})"
                 )
                 detail = _format_active_detail(active_sub_state)
                 with dashboard._lock:
@@ -2656,14 +2875,42 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 conversion_incomplete[0] = True
                                 print(f"Error gambar: {error}", file=sys.__stdout__, flush=True)
                 if backup:
-                    with checkpoint.lock:
-                        _flush_checkpoint(
-                            checkpoint,
-                            unit_complete=(
-                                not interrupted[0] and not unit_conversion_incomplete[0]
-                            ),
+                    child_ok = not interrupted[0] and not unit_conversion_incomplete[0]
+                    if parent_folder:
+                        with checkpoint.lock:
+                            _finalize_checkpoint_child(
+                                checkpoint,
+                                folder_name,
+                                mark_complete=child_ok,
+                                resume_skip=child_ok,
+                            )
+                            if os.path.isdir(target_path):
+                                for current_root, directories, files in os.walk(
+                                    target_path, topdown=False
+                                ):
+                                    if not files and not directories:
+                                        try:
+                                            os.rmdir(current_root)
+                                        except OSError:
+                                            pass
+                        parent_unit_counts[parent_folder] = (
+                            parent_unit_counts.get(parent_folder, 1) - 1
                         )
-                moved_after = checkpoint.moved_total_bytes if backup else 0
+                        if parent_unit_counts[parent_folder] <= 0:
+                            with checkpoint.lock:
+                                _flush_parent_checkpoint(checkpoint, unit_complete=False)
+                            parent_checkpoints.pop(parent_folder, None)
+                            parent_work_path = os.path.join(work_dir, parent_folder)
+                            if os.path.isdir(parent_work_path):
+                                try:
+                                    if not os.listdir(parent_work_path):
+                                        os.rmdir(parent_work_path)
+                                except OSError:
+                                    pass
+                    else:
+                        with checkpoint.lock:
+                            _flush_checkpoint(checkpoint, unit_complete=child_ok)
+                moved_after = (checkpoint.moved_total_bytes - moved_before) if backup else 0
                 active_checkpoint[0] = None
                 active_convert_dir[0] = None
                 active_sub_state = None
@@ -2677,7 +2924,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     dashboard.active_folder_detail = ""
                 dashboard.refresh(
                     force=True,
-                    text_line=f"[convert] {folder_name}: selesai ({_format_size(item_before)} -> {_format_size(item_after)})",
+                    text_line=f"[convert] {display_name}: selesai ({_format_size(item_before)} -> {_format_size(item_after)})",
                 )
             else:
                 item_before = _entry_size_bytes(target_path)
@@ -2690,13 +2937,23 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 single_checkpoint = None
                 unit_conversion_incomplete = False
                 if backup:
-                    single_checkpoint = ConversionCheckpoint(
-                        source_unit=source_unit,
-                        target_path=work_dir,
-                        folder_name="",
-                        single_file=True,
-                    )
+                    if parent_folder:
+                        single_checkpoint = _get_or_create_parent_checkpoint(
+                            parent_folder, source_unit
+                        )
+                    else:
+                        single_checkpoint = ConversionCheckpoint(
+                            source_unit=source_unit,
+                            target_path=work_dir,
+                            folder_name="",
+                            single_file=True,
+                        )
                     active_checkpoint[0] = single_checkpoint
+                moved_before = (
+                    single_checkpoint.moved_total_bytes
+                    if (backup and single_checkpoint is not None)
+                    else 0
+                )
 
                 try:
                     if lower.endswith(convert.VIDEO_EXT):
@@ -2775,18 +3032,30 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             )
                         if not terminal and not unit_conversion_incomplete:
                             conversion_incomplete[0] = True
-                        _flush_checkpoint(
-                            single_checkpoint,
-                            unit_complete=(
-                                terminal
-                                and not interrupted[0]
-                                and not unit_conversion_incomplete
-                            ),
+                        file_ok = (
+                            terminal
+                            and not interrupted[0]
+                            and not unit_conversion_incomplete
                         )
+                        if parent_folder:
+                            if file_ok:
+                                single_checkpoint.parent_source_units[relative_source] = source_unit
+                            parent_unit_counts[parent_folder] = (
+                                parent_unit_counts.get(parent_folder, 1) - 1
+                            )
+                            if (
+                                single_checkpoint.parent_bytes >= max_bytes
+                                or parent_unit_counts[parent_folder] <= 0
+                            ):
+                                _flush_parent_checkpoint(single_checkpoint, unit_complete=False)
+                                if parent_unit_counts[parent_folder] <= 0:
+                                    parent_checkpoints.pop(parent_folder, None)
+                        else:
+                            _flush_checkpoint(single_checkpoint, unit_complete=file_ok)
                     active_checkpoint[0] = None
 
                 grand_after += _entry_size_bytes(target_path) + (
-                    single_checkpoint.moved_total_bytes
+                    (single_checkpoint.moved_total_bytes - moved_before)
                     if (backup and single_checkpoint is not None)
                     else 0
                 )
@@ -2794,6 +3063,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     dashboard.after_bytes = grand_after
                 dashboard.refresh(force=True)
 
+        if backup:
+            _flush_remaining_parent_checkpoints()
         copy_thread.join()
         extract_thread.join()
         if backup_thread is not None:
@@ -2809,6 +3080,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             with checkpoint.lock:
                 _flush_checkpoint(checkpoint, unit_complete=False)
             active_checkpoint[0] = None
+        if backup:
+            _flush_remaining_parent_checkpoints()
         copy_thread.join()
         extract_thread.join()
         if backup_thread is not None:
@@ -2826,16 +3099,6 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     if backup_errors:
         print(f"Peringatan error upload: {backup_errors[0]}", flush=True)
 
-    if grand_before > 0:
-        saved_pct = (grand_before - grand_after) / grand_before * 100
-        dashboard.refresh(
-            force=True,
-            text_line=(
-                f"Total penghematan: {_format_size(grand_before)} -> "
-                f"{_format_size(grand_after)} (hemat {saved_pct:.1f}%)"
-            ),
-        )
-
     ok = (
         not backup_failed[0]
         and not interrupted[0]
@@ -2852,6 +3115,17 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 quiet=quiet,
                 password=password,
             )
+            if ok and loose_targets:
+                loose_archives = [
+                    target
+                    for target in loose_targets
+                    if os.path.isfile(target) and _is_7z_archive(os.path.basename(target))
+                ]
+                if loose_archives:
+                    with dashboard._lock:
+                        dashboard.groups_created += 1
+                        dashboard.upload_done += 1
+                        dashboard.upload_parts += len(loose_archives)
 
         if ok and cleanup_source and not copy_errors:
             has_loose_archives = any(
@@ -2868,9 +3142,22 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             if cleaned_source_names:
                 print("Isi folder sumber telah dibersihkan setelah backup terverifikasi.", flush=True)
 
+    if grand_before > 0:
+        saved_pct = (grand_before - grand_after) / grand_before * 100
+        dashboard.refresh(
+            force=True,
+            text_line=(
+                f"Total penghematan: {_format_size(grand_before)} -> "
+                f"{_format_size(grand_after)} (hemat {saved_pct:.1f}%)"
+            ),
+        )
+
+    final_summary = dashboard.render_final_summary(grand_before, grand_after)
     with dashboard._lock:
         dashboard.phase = "Selesai" if ok else "Selesai dengan catatan"
-    dashboard.refresh(force=True)
+    dashboard.refresh(force=True, text_line=final_summary)
+    if dashboard.is_html:
+        print(final_summary, flush=True)
 
     if shutdown and not interrupted[0] and not conversion_incomplete[0]:
         shutdown_colab_runtime()

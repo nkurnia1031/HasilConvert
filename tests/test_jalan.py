@@ -1565,6 +1565,130 @@ class JalanTests(unittest.TestCase):
             self.assertIn("size: 100 B -> 50 B (hemat 50.0%)", log_content)
             self.assertIn("Total penghematan: 300 B -> 150 B (hemat 50.0%)", log_content)
 
+    def test_group_source_entries_expands_subfolder_archives_into_per_archive_units(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            worker = root / "worker1-261215"
+            worker.mkdir()
+            (worker / "149.7z.001").write_bytes(b"a")
+            (worker / "151.7z.001").write_bytes(b"b")
+            (worker / "156.7z.001").write_bytes(b"c1")
+            (worker / "156.7z.002").write_bytes(b"c2")
+
+            plain = root / "Adventures"
+            plain.mkdir()
+            (plain / "clip.mp4").write_bytes(b"v")
+
+            units = jalan._group_source_entries(str(root))
+            self.assertEqual(
+                units,
+                [
+                    ("dir", ["Adventures"]),
+                    ("archive", ["worker1-261215/149.7z.001"]),
+                    ("archive", ["worker1-261215/151.7z.001"]),
+                    ("archive", ["worker1-261215/156.7z.001", "worker1-261215/156.7z.002"]),
+                ],
+            )
+
+    def test_pipeline_streams_archives_inside_subfolder_with_rolling_grouping_and_final_summary(self):
+        import shutil
+        import subprocess
+        import threading
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            worker_src = source_dir / "worker1-261215"
+            worker_src.mkdir(parents=True)
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("stream_secret\n", encoding="utf-8")
+
+            (worker_src / "149.7z.001").write_bytes(b"a" * 10)
+            (worker_src / "151.7z.001").write_bytes(b"b" * 10)
+            (worker_src / "156.7z.001").write_bytes(b"c" * 10)
+            (worker_src / "156.7z.002").write_bytes(b"d" * 10)
+
+            first_group_uploaded_before_last_convert = threading.Event()
+            first_group_7z_done = threading.Event()
+            extracted_names = []
+
+            def fake_extract(filepath, password=None, interactive=True, quiet=False):
+                name = os.path.basename(filepath)
+                extracted_names.append(name)
+                base_name = jalan.extract.get_extract_folder_name(name)
+                out_dir = Path(filepath).parent / base_name
+                out_dir.mkdir(exist_ok=True)
+                (out_dir / f"{base_name}.mp4").write_bytes(b"v" * 200)
+                for part in jalan.extract.get_multipart_group(filepath):
+                    if os.path.exists(part):
+                        os.remove(part)
+                return True
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                first_group_7z_done.set()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                if Path(path).name == "156":
+                    if first_group_7z_done.wait(timeout=5.0):
+                        for _ in range(50):
+                            if (
+                                backup_root / "worker1-261215" / "group 1.7z.001"
+                            ).is_file():
+                                first_group_uploaded_before_last_convert.set()
+                                break
+                            import time
+                            time.sleep(0.02)
+                for item in sorted(Path(path).glob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=200,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fake_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(extracted_names, ["149.7z.001", "151.7z.001", "156.7z.001"])
+            self.assertTrue(first_group_uploaded_before_last_convert.is_set())
+            self.assertTrue((backup_root / "worker1-261215" / "group 1.7z.001").is_file())
+            self.assertTrue((backup_root / "worker1-261215" / "group 2.7z.001").is_file())
+            self.assertFalse(worker_src.exists())
+
+            log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
+            self.assertIn("Pipeline dimulai: 3 item dari sumber.", log_content)
+            self.assertIn("Ringkasan akhir:", log_content)
+            self.assertIn("- Copy Drive   : 3/3 item", log_content)
+            self.assertIn("- Extract      : 3/3 item", log_content)
+            self.assertIn("- Convert      : 3/3 file (done:3 skip:0 fail:0)", log_content)
+            self.assertIn("- Grouping 7z  : 2 grup", log_content)
+            self.assertIn("- Upload Drive : 2 grup (2 file arsip)", log_content)
+            self.assertIn("- Penghematan  : 600 B -> 300 B (hemat 50.0%)", log_content)
+
 
 if __name__ == "__main__":
     unittest.main()
