@@ -1462,6 +1462,14 @@ def _find_sibling_archive_parts(directory, archive_key):
     return found
 
 
+def _dir_contains_archive(dir_path):
+    for _, _, files in os.walk(dir_path):
+        for filename in files:
+            if extract.is_main_part(filename) or _is_multipart_archive_name(filename):
+                return True
+    return False
+
+
 def _group_source_entries(source_dir):
     if not os.path.isdir(source_dir):
         return []
@@ -2277,14 +2285,39 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         shutil.move(stg_item, dst_item)
                     ready_paths.append(dst_item)
 
+                needs_extract = (
+                    kind == "archive"
+                    or (kind == "dir" and ready_paths and _dir_contains_archive(ready_paths[0]))
+                )
                 with dashboard._lock:
                     dashboard.copy_done += 1
                     dashboard.copy_bytes += unit_bytes
                     dashboard.live_staging_bytes = 0
-                dashboard.refresh(
-                    text_line=f"[copy] {idx}/{total_units}: siap ({_format_size(unit_bytes)})"
-                )
-                extract_queue.put((idx, kind, ready_paths, tuple(names)))
+                    if not needs_extract:
+                        dashboard.extract_done += 1
+
+                if needs_extract:
+                    dashboard.refresh(
+                        text_line=f"[copy] {idx}/{total_units}: siap ({_format_size(unit_bytes)})"
+                    )
+                    extract_queue.put((idx, kind, ready_paths, tuple(names)))
+                else:
+                    dashboard.refresh(
+                        text_line=(
+                            f"[copy] {idx}/{total_units}: siap ({_format_size(unit_bytes)}), "
+                            "langsung antre convert"
+                        )
+                    )
+                    if kind == "dir" and ready_paths:
+                        _enqueue_convert("dir", ready_paths[0], source_names=tuple(names))
+                    else:
+                        for p in ready_paths:
+                            file_source_names = (
+                                tuple(names)
+                                if len(ready_paths) == 1 and names
+                                else (os.path.basename(p),)
+                            )
+                            _enqueue_convert("file", p, source_names=file_source_names)
         except Exception as error:
             copy_errors.append(error)
         finally:

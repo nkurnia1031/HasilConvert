@@ -1871,6 +1871,110 @@ class JalanTests(unittest.TestCase):
             self.assertIn("ditunda, menunggu part lengkap (158)", log_content)
             self.assertIn("[extract] retry 158: gagal / part belum lengkap (dilewati)", log_content)
 
+    def test_pipeline_converts_non_archive_immediately_after_copy_without_waiting_for_extract(self):
+        import shutil
+        import subprocess
+        import threading
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            source_dir.mkdir()
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("bypass_secret\n", encoding="utf-8")
+
+            # Arsip pertama yang akan memblokir worker extract
+            (source_dir / "a_slow.zip").write_bytes(b"zipbytes")
+            # File non-arsip dan folder non-arsip yang seharusnya langsung convert tanpa tunggu extract
+            (source_dir / "b_loose.mp4").write_bytes(b"v" * 200)
+            plain_dir = source_dir / "c_plain_folder"
+            plain_dir.mkdir()
+            (plain_dir / "clip.mp4").write_bytes(b"v" * 200)
+
+            non_archive_converted = threading.Event()
+            converted_names = []
+            converted_lock = threading.Lock()
+
+            def fake_extract(filepath, password=None, interactive=True, quiet=False):
+                # Tahan ekstraksi arsip sampai file & folder non-arsip selesai diconvert
+                non_archive_converted.wait(timeout=2.0)
+                out_dir = Path(filepath).parent / "a_slow"
+                out_dir.mkdir(exist_ok=True)
+                (out_dir / "from_zip.mp4").write_bytes(b"v" * 200)
+                os.remove(filepath)
+                return True
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                p = Path(path)
+                targets = [p] if p.is_file() else sorted(p.glob("*.mp4"))
+                for item in targets:
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+                    with converted_lock:
+                        converted_names.append(item.name)
+                        if {"b_loose.mp4", "clip.mp4"}.issubset(set(converted_names)):
+                            non_archive_converted.set()
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_convert_single_video(path, progress_callback=None, **kwargs):
+                item = Path(path)
+                progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                item.write_bytes(b"x" * 100)
+                progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+                with converted_lock:
+                    converted_names.append(item.name)
+                    if {"b_loose.mp4", "clip.mp4"}.issubset(set(converted_names)):
+                        non_archive_converted.set()
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(
+                jalan.convert, "convert_ts_to_mp4", side_effect=fake_convert_single_video
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fake_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertTrue(
+                non_archive_converted.is_set(),
+                "File dan folder non-arsip harus langsung diconvert tanpa menunggu ekstraksi arsip lain.",
+            )
+            # b_loose.mp4 dan clip.mp4 harus sudah selesai convert sebelum from_zip.mp4
+            self.assertIn("from_zip.mp4", converted_names)
+            self.assertLess(
+                converted_names.index("b_loose.mp4"),
+                converted_names.index("from_zip.mp4"),
+            )
+            self.assertLess(
+                converted_names.index("clip.mp4"),
+                converted_names.index("from_zip.mp4"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
