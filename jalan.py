@@ -1385,6 +1385,83 @@ def _archive_group_key(filename):
     return ("file", filename)
 
 
+def _is_multipart_archive_name(filename):
+    lower = filename.lower()
+    return any(
+        re.match(pattern, lower)
+        for pattern in (
+            r"^.+?\.part\d+\.rar$",
+            r"^.+?\.r\d+$",
+            r"^.+?\.7z\.\d+$",
+            r"^.+?\.zip\.\d+$",
+            r"^.+?\.z\d+$",
+        )
+    )
+
+
+def _has_missing_multipart_gap(filenames):
+    lowers = [os.path.basename(name).lower() for name in filenames]
+    numbered = []
+    for name in lowers:
+        for pattern in (
+            r"^.+?\.7z\.(\d+)$",
+            r"^.+?\.zip\.(\d+)$",
+            r"^.+?\.part(\d+)\.rar$",
+        ):
+            match = re.match(pattern, name)
+            if match:
+                numbered.append(int(match.group(1)))
+                break
+    if numbered:
+        unique = sorted(set(numbered))
+        if unique != list(range(1, unique[-1] + 1)):
+            return True
+
+    z_parts = []
+    for name in lowers:
+        match = re.match(r"^.+?\.z(\d+)$", name)
+        if match:
+            z_parts.append(int(match.group(1)))
+    if z_parts:
+        if not any(name.endswith(".zip") for name in lowers):
+            return True
+        unique = sorted(set(z_parts))
+        if unique != list(range(1, unique[-1] + 1)):
+            return True
+
+    r_parts = []
+    for name in lowers:
+        match = re.match(r"^.+?\.r(\d+)$", name)
+        if match:
+            r_parts.append(int(match.group(1)))
+    if r_parts:
+        if not any(name.endswith(".rar") for name in lowers):
+            return True
+        unique = sorted(set(r_parts))
+        if unique != list(range(0, unique[-1] + 1)):
+            return True
+
+    return False
+
+
+def _find_sibling_archive_parts(directory, archive_key):
+    if not directory or not os.path.isdir(directory):
+        return []
+    found = []
+    try:
+        for name in sorted(os.listdir(directory)):
+            if name.startswith("."):
+                continue
+            full_path = os.path.join(directory, name)
+            if os.path.isfile(full_path):
+                kind, key = _archive_group_key(name)
+                if kind == "archive" and key == archive_key:
+                    found.append(name)
+    except OSError:
+        pass
+    return found
+
+
 def _group_source_entries(source_dir):
     if not os.path.isdir(source_dir):
         return []
@@ -2156,6 +2233,23 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         text_line=f"[resume] {idx}/{total_units}: dilewati, arsip terverifikasi"
                     )
                     continue
+                if kind == "archive" and names:
+                    first_name = names[0]
+                    arc_parent = first_name.split("/", 1)[0] if "/" in first_name else None
+                    _, arc_key = _archive_group_key(os.path.basename(first_name))
+                    src_scan_dir = os.path.join(source_dir, arc_parent) if arc_parent else source_dir
+                    sibling_basenames = _find_sibling_archive_parts(src_scan_dir, arc_key)
+                    if sibling_basenames:
+                        refreshed = [
+                            f"{arc_parent}/{b}" if arc_parent else b
+                            for b in sibling_basenames
+                        ]
+                        if set(refreshed) != set(names):
+                            names = sorted(set(names) | set(refreshed))
+                            source_fingerprints[_source_unit_key(names)] = _source_fingerprint(
+                                source_dir, names
+                            )
+
                 staged_paths = []
                 unit_bytes = 0
                 for name in names:
@@ -2198,6 +2292,115 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             extract_queue.put(None)
 
     def _extract_worker():
+        deferred_archives = {}
+        retry_serial = [0]
+
+        def _attempt_archive_extract(idx, part_paths, source_names, parent_folder,
+                                     archive_key, allow_defer=True, is_retry=False):
+            retry_serial[0] += 1
+            job_dir = os.path.join(
+                extracting_dir,
+                f"retry_{retry_serial[0]}" if is_retry else f"job_{idx}",
+            )
+            os.makedirs(job_dir, exist_ok=True)
+            moved_paths = []
+            main_part = None
+            for p in part_paths:
+                if not os.path.isfile(p):
+                    continue
+                dst = os.path.join(job_dir, os.path.basename(p))
+                shutil.move(p, dst)
+                moved_paths.append(dst)
+                if extract.is_main_part(os.path.basename(dst)):
+                    main_part = dst
+
+            part_names = [os.path.basename(mp) for mp in moved_paths]
+            is_multipart = any(_is_multipart_archive_name(name) for name in part_names)
+            has_gap = _has_missing_multipart_gap(part_names)
+
+            if main_part and not has_gap:
+                base_name = extract.get_extract_folder_name(os.path.basename(main_part))
+                ok = extractor(
+                    main_part,
+                    password=password,
+                    interactive=False,
+                    quiet=quiet,
+                )
+                extracted_src = os.path.join(job_dir, base_name)
+                if ok and os.path.isdir(extracted_src):
+                    target_dir = (
+                        os.path.join(work_dir, parent_folder, base_name)
+                        if parent_folder
+                        else os.path.join(work_dir, base_name)
+                    )
+                    os.makedirs(os.path.dirname(target_dir), exist_ok=True)
+                    _merge_move_dir(extracted_src, target_dir)
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    with dashboard._lock:
+                        dashboard.extract_done += 1
+                        dashboard.live_extract_bytes = 0
+                    label = (
+                        f"[extract] retry {base_name}: selesai ({len(moved_paths)} part)"
+                        if is_retry
+                        else f"[extract] {idx}/{total_units}: selesai"
+                    )
+                    dashboard.refresh(force=is_retry, text_line=label)
+                    _enqueue_convert("dir", target_dir, source_names=source_names)
+                    return True
+
+            fallback_root = (
+                os.path.join(work_dir, parent_folder)
+                if parent_folder
+                else work_dir
+            )
+            if allow_defer and is_multipart and moved_paths:
+                os.makedirs(fallback_root, exist_ok=True)
+                deferred_paths = []
+                for mp in moved_paths:
+                    if os.path.exists(mp):
+                        dst = os.path.join(fallback_root, os.path.basename(mp))
+                        shutil.move(mp, dst)
+                        deferred_paths.append(dst)
+                shutil.rmtree(job_dir, ignore_errors=True)
+                deferred_key = (parent_folder, archive_key)
+                existing = deferred_archives.get(deferred_key)
+                if existing:
+                    merged_paths = sorted(set(existing["paths"]) | set(deferred_paths))
+                    merged_sources = tuple(sorted(set(existing["source_names"]) | set(source_names)))
+                    existing["paths"] = merged_paths
+                    existing["source_names"] = merged_sources
+                else:
+                    deferred_archives[deferred_key] = {
+                        "idx": idx,
+                        "paths": sorted(deferred_paths),
+                        "source_names": tuple(source_names),
+                        "fallback_root": fallback_root,
+                    }
+                dashboard.refresh(
+                    force=True,
+                    text_line=f"[extract] {idx}/{total_units}: ditunda, menunggu part lengkap ({archive_key})",
+                )
+                return False
+
+            # Final fallback: bersihkan salinan kerja sementara (sumber di Drive tetap aman)
+            shutil.rmtree(job_dir, ignore_errors=True)
+            if parent_folder and os.path.isdir(fallback_root):
+                try:
+                    if not os.listdir(fallback_root):
+                        os.rmdir(fallback_root)
+                except OSError:
+                    pass
+            with dashboard._lock:
+                dashboard.extract_done += 1
+                dashboard.live_extract_bytes = 0
+            label = (
+                f"[extract] retry {archive_key}: gagal / part belum lengkap (dilewati)"
+                if is_retry
+                else f"[extract] {idx}/{total_units}: dilewati"
+            )
+            dashboard.refresh(force=is_retry, text_line=label)
+            return False
+
         try:
             while True:
                 item = extract_queue.get()
@@ -2211,62 +2414,31 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 )
                 try:
                     if kind == "archive":
-                        job_dir = os.path.join(extracting_dir, f"job_{idx}")
-                        os.makedirs(job_dir, exist_ok=True)
-                        moved_paths = []
-                        main_part = None
-                        for p in ready_paths:
-                            dst = os.path.join(job_dir, os.path.basename(p))
-                            shutil.move(p, dst)
-                            moved_paths.append(dst)
-                            if extract.is_main_part(os.path.basename(dst)):
-                                main_part = dst
-
-                        if main_part:
-                            base_name = extract.get_extract_folder_name(
-                                os.path.basename(main_part)
-                            )
-                            ok = extractor(
-                                main_part,
-                                password=password,
-                                interactive=False,
-                                quiet=quiet,
-                            )
-                            extracted_src = os.path.join(job_dir, base_name)
-                            if ok and os.path.isdir(extracted_src):
-                                target_dir = (
-                                    os.path.join(work_dir, parent_folder, base_name)
-                                    if parent_folder
-                                    else os.path.join(work_dir, base_name)
-                                )
-                                os.makedirs(os.path.dirname(target_dir), exist_ok=True)
-                                _merge_move_dir(extracted_src, target_dir)
-                                shutil.rmtree(job_dir, ignore_errors=True)
-                                with dashboard._lock:
-                                    dashboard.extract_done += 1
-                                    dashboard.live_extract_bytes = 0
-                                dashboard.refresh(
-                                    text_line=f"[extract] {idx}/{total_units}: selesai"
-                                )
-                                _enqueue_convert("dir", target_dir, source_names=source_names)
-                                continue
-
-                        # Fallback: kembalikan file ke work_dir jika gagal extract
-                        fallback_root = (
-                            os.path.join(work_dir, parent_folder)
-                            if parent_folder
-                            else work_dir
+                        _, archive_key = _archive_group_key(
+                            os.path.basename(ready_paths[0])
+                            if ready_paths
+                            else os.path.basename(source_names[0])
                         )
-                        os.makedirs(fallback_root, exist_ok=True)
-                        for mp in moved_paths:
-                            if os.path.exists(mp):
-                                shutil.move(mp, os.path.join(fallback_root, os.path.basename(mp)))
-                        shutil.rmtree(job_dir, ignore_errors=True)
-                        with dashboard._lock:
-                            dashboard.extract_done += 1
-                            dashboard.live_extract_bytes = 0
-                        dashboard.refresh(
-                            text_line=f"[extract] {idx}/{total_units}: dilewati"
+                        deferred_key = (parent_folder, archive_key)
+                        combined_paths = list(ready_paths)
+                        combined_sources = tuple(source_names)
+                        if deferred_key in deferred_archives:
+                            prev = deferred_archives.pop(deferred_key)
+                            combined_paths = sorted(set(prev["paths"]) | set(combined_paths))
+                            combined_sources = tuple(
+                                sorted(set(prev["source_names"]) | set(combined_sources))
+                            )
+                            source_fingerprints[_source_unit_key(combined_sources)] = (
+                                _source_fingerprint(source_dir, combined_sources)
+                            )
+                        _attempt_archive_extract(
+                            idx,
+                            combined_paths,
+                            combined_sources,
+                            parent_folder,
+                            archive_key,
+                            allow_defer=True,
+                            is_retry=False,
                         )
                     elif kind == "dir":
                         dir_path = ready_paths[0]
@@ -2298,6 +2470,48 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 else (os.path.basename(p),)
                             )
                             _enqueue_convert("file", p, source_names=file_source_names)
+                except Exception as error:
+                    extract_errors.append(error)
+
+            # Retry arsip berpart yang tertunda setelah semua proses copy selesai
+            for (parent_folder, archive_key), info in list(deferred_archives.items()):
+                try:
+                    fallback_root = info["fallback_root"]
+                    os.makedirs(fallback_root, exist_ok=True)
+                    src_scan_dir = (
+                        os.path.join(source_dir, parent_folder)
+                        if parent_folder
+                        else source_dir
+                    )
+                    combined_sources = set(info["source_names"])
+                    combined_paths = {p for p in info["paths"] if os.path.isfile(p)}
+                    for sibling in _find_sibling_archive_parts(src_scan_dir, archive_key):
+                        rel_name = f"{parent_folder}/{sibling}" if parent_folder else sibling
+                        local_dst = os.path.join(fallback_root, sibling)
+                        if not os.path.isfile(local_dst):
+                            src_file = os.path.join(src_scan_dir, sibling)
+                            if os.path.isfile(src_file):
+                                shutil.copy2(src_file, local_dst)
+                                copied_extra = _entry_size_bytes(local_dst)
+                                with dashboard._lock:
+                                    dashboard.copy_bytes += copied_extra
+                        if os.path.isfile(local_dst):
+                            combined_paths.add(local_dst)
+                            combined_sources.add(rel_name)
+
+                    sorted_sources = tuple(sorted(combined_sources))
+                    source_fingerprints[_source_unit_key(sorted_sources)] = _source_fingerprint(
+                        source_dir, sorted_sources
+                    )
+                    _attempt_archive_extract(
+                        info["idx"],
+                        sorted(combined_paths),
+                        sorted_sources,
+                        parent_folder,
+                        archive_key,
+                        allow_defer=False,
+                        is_retry=True,
+                    )
                 except Exception as error:
                     extract_errors.append(error)
         finally:

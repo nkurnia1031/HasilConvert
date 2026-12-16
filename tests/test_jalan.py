@@ -1689,6 +1689,188 @@ class JalanTests(unittest.TestCase):
             self.assertIn("- Upload Drive : 2 grup (2 file arsip)", log_content)
             self.assertIn("- Penghematan  : 600 B -> 300 B (hemat 50.0%)", log_content)
 
+    def test_has_missing_multipart_gap_detects_missing_or_gapped_parts(self):
+        self.assertFalse(jalan._has_missing_multipart_gap(["156.7z.001", "156.7z.002"]))
+        self.assertTrue(jalan._has_missing_multipart_gap(["156.7z.001", "156.7z.003"]))
+        self.assertTrue(jalan._has_missing_multipart_gap(["156.7z.002"]))
+        self.assertFalse(jalan._has_missing_multipart_gap(["a.zip.001", "a.zip.002"]))
+        self.assertTrue(jalan._has_missing_multipart_gap(["a.zip.001", "a.zip.003"]))
+        self.assertFalse(jalan._has_missing_multipart_gap(["vid.part1.rar", "vid.part2.rar"]))
+        self.assertTrue(jalan._has_missing_multipart_gap(["vid.part1.rar", "vid.part3.rar"]))
+        self.assertTrue(jalan._has_missing_multipart_gap(["pack.z01"]))
+        self.assertFalse(jalan._has_missing_multipart_gap(["pack.zip", "pack.z01"]))
+        self.assertTrue(jalan._has_missing_multipart_gap(["old.r00"]))
+        self.assertFalse(jalan._has_missing_multipart_gap(["old.rar", "old.r00"]))
+
+    def test_pipeline_defers_and_retries_multipart_archive_when_missing_part_arrives_later(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            worker_src = source_dir / "worker1-261215"
+            worker_src.mkdir(parents=True)
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("retry_secret\n", encoding="utf-8")
+
+            (worker_src / "149.7z.001").write_bytes(b"a" * 10)
+            (worker_src / "156.7z.001").write_bytes(b"c1" * 10)
+
+            attempts = []
+
+            def fake_extract(filepath, password=None, interactive=True, quiet=False):
+                name = os.path.basename(filepath)
+                base_name = jalan.extract.get_extract_folder_name(name)
+                parts_present = sorted(
+                    os.path.basename(p) for p in jalan.extract.get_multipart_group(filepath)
+                )
+                attempts.append((name, parts_present))
+                if base_name == "156" and "156.7z.002" not in parts_present:
+                    # Simulasikan part 002 baru muncul di Drive setelah attempt pertama gagal
+                    (worker_src / "156.7z.002").write_bytes(b"c2" * 10)
+                    return False
+
+                out_dir = Path(filepath).parent / base_name
+                out_dir.mkdir(exist_ok=True)
+                (out_dir / f"{base_name}.mp4").write_bytes(b"v" * 200)
+                for part in jalan.extract.get_multipart_group(filepath):
+                    if os.path.exists(part):
+                        os.remove(part)
+                return True
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).glob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fake_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(
+                attempts,
+                [
+                    ("149.7z.001", ["149.7z.001"]),
+                    ("156.7z.001", ["156.7z.001"]),
+                    ("156.7z.001", ["156.7z.001", "156.7z.002"]),
+                ],
+            )
+            self.assertTrue((backup_root / "worker1-261215" / "group 1.7z.001").is_file())
+            self.assertFalse(worker_src.exists())
+
+            log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
+            self.assertIn("ditunda, menunggu part lengkap (156)", log_content)
+            self.assertIn("[extract] retry 156: selesai (2 part)", log_content)
+            self.assertIn("- Extract      : 2/2 item", log_content)
+
+    def test_pipeline_skips_permanently_incomplete_multipart_archive_and_preserves_source(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            worker_src = source_dir / "worker1-261215"
+            worker_src.mkdir(parents=True)
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("gap_secret\n", encoding="utf-8")
+
+            (worker_src / "149.7z.001").write_bytes(b"a" * 10)
+            (worker_src / "158.7z.001").write_bytes(b"g1" * 10)
+            (worker_src / "158.7z.003").write_bytes(b"g3" * 10)
+
+            extracted_names = []
+
+            def fake_extract(filepath, password=None, interactive=True, quiet=False):
+                name = os.path.basename(filepath)
+                extracted_names.append(name)
+                base_name = jalan.extract.get_extract_folder_name(name)
+                out_dir = Path(filepath).parent / base_name
+                out_dir.mkdir(exist_ok=True)
+                (out_dir / f"{base_name}.mp4").write_bytes(b"v" * 200)
+                for part in jalan.extract.get_multipart_group(filepath):
+                    if os.path.exists(part):
+                        os.remove(part)
+                return True
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).glob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fake_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(extracted_names, ["149.7z.001"])
+            self.assertTrue((backup_root / "worker1-261215" / "group 1.7z.001").is_file())
+            self.assertFalse((worker_src / "149.7z.001").exists())
+            self.assertTrue((worker_src / "158.7z.001").is_file())
+            self.assertTrue((worker_src / "158.7z.003").is_file())
+
+            log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
+            self.assertIn("ditunda, menunggu part lengkap (158)", log_content)
+            self.assertIn("[extract] retry 158: gagal / part belum lengkap (dilewati)", log_content)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,6 +83,15 @@ def get_multipart_group(filepath):
             if f.lower().startswith(base.lower() + '.')
         ]
 
+    zip_part_match = re.match(r'(.+\.zip)\.\d+$', filename, re.IGNORECASE)
+    if zip_part_match:
+        base = zip_part_match.group(1)
+        return [
+            os.path.join(folder, f)
+            for f in os.listdir(folder)
+            if f.lower().startswith(base.lower() + '.')
+        ]
+
     zip_match = re.match(r'(.+)\.zip$', filename, re.IGNORECASE)
     if zip_match:
         base = zip_match.group(1)
@@ -110,7 +119,8 @@ def is_main_part(filename):
         lower.endswith('.7z') or
         lower.endswith('.zip') or
         lower.endswith('.rar') or
-        lower.endswith('.7z.001')
+        lower.endswith('.7z.001') or
+        lower.endswith('.zip.001')
     )
 
 
@@ -122,6 +132,10 @@ def get_extract_folder_name(filename):
     seven_part_match = re.match(r'(.+)\.7z\.\d+$', filename, re.IGNORECASE)
     if seven_part_match:
         return os.path.basename(seven_part_match.group(1))
+
+    zip_part_match = re.match(r'(.+)\.zip\.\d+$', filename, re.IGNORECASE)
+    if zip_part_match:
+        return os.path.basename(zip_part_match.group(1))
 
     return os.path.splitext(filename)[0]
 
@@ -247,7 +261,7 @@ def extract_archive(filepath, password=None, interactive=True, quiet=False):
     extract_dir = os.path.join(folder, base_name)
     extract_dir_preexisting = os.path.isdir(extract_dir)
 
-    if lower.endswith(('.7z', '.7z.001', '.zip', '.rar')):
+    if lower.endswith(('.7z', '.7z.001', '.zip', '.zip.001', '.rar')):
         def builder(_password):
             return [
                 '7z', 'x',
