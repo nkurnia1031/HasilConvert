@@ -1470,6 +1470,14 @@ def _dir_contains_archive(dir_path):
     return False
 
 
+def _is_non_owner_drive_source(source_dir):
+    for candidate in (os.path.abspath(source_dir), os.path.realpath(source_dir)):
+        parts = [p.lower() for p in candidate.replace("\\", "/").split("/") if p]
+        if ".shortcut-targets-by-id" in parts or "shared with me" in parts:
+            return True
+    return False
+
+
 def _group_source_entries(source_dir):
     if not os.path.isdir(source_dir):
         return []
@@ -1862,6 +1870,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     if backup:
         os.makedirs(pending_root, exist_ok=True)
 
+    move_source_to_done = _is_non_owner_drive_source(source_dir)
+
     def _cleanup_source_names(names, expected_fingerprint=None):
         if expected_fingerprint is not None:
             current_fingerprint = _source_fingerprint(source_dir, names)
@@ -1872,25 +1882,41 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 )
                 return False
         parent_dirs = set()
+        done_root = os.path.join(source_dir, ".selesai")
         for name in names:
             if name in cleaned_source_names:
                 continue
             item_path = os.path.join(source_dir, *name.split("/"))
-            if os.path.isdir(item_path):
-                shutil.rmtree(item_path)
-            elif os.path.exists(item_path):
-                os.remove(item_path)
+            if move_source_to_done:
+                if os.path.exists(item_path):
+                    dst_path = os.path.join(done_root, *name.split("/"))
+                    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+                    if os.path.isdir(item_path):
+                        _merge_move_dir(item_path, dst_path)
+                    else:
+                        if os.path.exists(dst_path):
+                            if os.path.isdir(dst_path):
+                                shutil.rmtree(dst_path)
+                            else:
+                                os.remove(dst_path)
+                        shutil.move(item_path, dst_path)
+            else:
+                if os.path.isdir(item_path):
+                    shutil.rmtree(item_path)
+                elif os.path.exists(item_path):
+                    os.remove(item_path)
             cleaned_source_names.add(name)
             if "/" in name:
                 parent_dirs.add(name.split("/", 1)[0])
-        for parent_name in sorted(parent_dirs):
-            parent_path = os.path.join(source_dir, parent_name)
-            if os.path.isdir(parent_path):
-                try:
-                    if not os.listdir(parent_path):
-                        os.rmdir(parent_path)
-                except OSError:
-                    pass
+        if not move_source_to_done:
+            for parent_name in sorted(parent_dirs):
+                parent_path = os.path.join(source_dir, parent_name)
+                if os.path.isdir(parent_path):
+                    try:
+                        if not os.listdir(parent_path):
+                            os.rmdir(parent_path)
+                    except OSError:
+                        pass
         return True
 
     def _ticker_worker():

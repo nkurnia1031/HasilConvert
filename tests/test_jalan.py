@@ -1975,6 +1975,89 @@ class JalanTests(unittest.TestCase):
                 converted_names.index("from_zip.mp4"),
             )
 
+    def test_is_non_owner_drive_source_detects_shortcut_and_shared_paths(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            normal_dir = root / "MyDrive" / "colab_belum"
+            normal_dir.mkdir(parents=True)
+
+            target_dir = root / ".shortcut-targets-by-id" / "abc123" / "colab_belum"
+            target_dir.mkdir(parents=True)
+            shortcut_dir = root / "MyDrive" / "colab_belum_shared"
+            os.symlink(target_dir, shortcut_dir)
+
+            self.assertFalse(jalan._is_non_owner_drive_source(str(normal_dir)))
+            self.assertTrue(jalan._is_non_owner_drive_source(str(shortcut_dir)))
+            self.assertTrue(jalan._is_non_owner_drive_source(str(target_dir)))
+
+    def test_pipeline_moves_finished_source_to_selesai_when_not_drive_owner(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shortcut_target = root / ".shortcut-targets-by-id" / "owner123" / "colab_belum"
+            shortcut_target.mkdir(parents=True)
+            source_dir = root / "MyDrive" / "colab_belum"
+            source_dir.parent.mkdir(parents=True)
+            os.symlink(shortcut_target, source_dir)
+
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("shared_secret\n", encoding="utf-8")
+
+            worker_src = source_dir / "worker1-261215"
+            worker_src.mkdir()
+            (worker_src / "149.7z.001").write_bytes(b"a" * 10)
+
+            def fake_extract(filepath, password=None, interactive=True, quiet=False):
+                base_name = jalan.extract.get_extract_folder_name(os.path.basename(filepath))
+                out_dir = Path(filepath).parent / base_name
+                out_dir.mkdir(exist_ok=True)
+                (out_dir / f"{base_name}.mp4").write_bytes(b"v" * 200)
+                os.remove(filepath)
+                return True
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).glob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fake_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertFalse((worker_src / "149.7z.001").exists())
+            self.assertTrue((source_dir / ".selesai" / "worker1-261215" / "149.7z.001").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
