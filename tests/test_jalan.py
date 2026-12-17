@@ -2058,6 +2058,91 @@ class JalanTests(unittest.TestCase):
             self.assertFalse((worker_src / "149.7z.001").exists())
             self.assertTrue((source_dir / ".selesai" / "worker1-261215" / "149.7z.001").is_file())
 
+    def test_pipeline_archives_images_into_unencrypted_images_zip_alongside_videos(self):
+        import shutil
+        import subprocess
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            album_src = source_dir / "AlbumCampur"
+            album_src.mkdir(parents=True)
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("img_zip_secret\n", encoding="utf-8")
+
+            (album_src / "clip.mp4").write_bytes(b"v" * 200)
+            (album_src / "photo1.jpg").write_bytes(b"img1" * 50)
+            (album_src / "photo2.jpg").write_bytes(b"img2" * 50)
+
+            archived_files = []
+            zip_contents = {}
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).glob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_process_image(image_path, mogrify_cmd, identify_cmd, progress_callback=None):
+                p = Path(image_path)
+                out_path = p.with_name(f"{p.stem}_recode{p.suffix}")
+                progress_callback(ProgressEvent(str(p), "image", "started", percent=0))
+                out_path.write_bytes(b"compressed")
+                p.unlink()
+                progress_callback(ProgressEvent(str(p), "image", "completed", percent=100))
+                return True
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                group_dir = Path(cwd, cmd[3])
+                for file_path in sorted(group_dir.rglob("*")):
+                    if file_path.is_file():
+                        rel = file_path.relative_to(group_dir).as_posix()
+                        archived_files.append(rel)
+                        if file_path.name == "images.zip":
+                            with zipfile.ZipFile(file_path, "r") as zf:
+                                zip_contents[rel] = sorted(zf.namelist())
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(group_dir)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(
+                jalan.img_compress, "find_mogrify_command", return_value=["mogrify"]
+            ), patch.object(
+                jalan.img_compress, "find_identify_command", return_value=["identify"]
+            ), patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value={".jpg"}
+            ), patch.object(
+                jalan.img_compress, "process_image", side_effect=fake_process_image
+            ), patch.object(
+                jalan, "run_7z", side_effect=fake_7z
+            ), redirect_stdout(io.StringIO()):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                )
+
+            self.assertTrue(ok)
+            self.assertIn("images.zip", archived_files)
+            self.assertIn("clip.mp4", archived_files)
+            self.assertNotIn("photo1_recode.jpg", archived_files)
+            self.assertNotIn("photo2_recode.jpg", archived_files)
+            self.assertEqual(
+                zip_contents.get("images.zip"),
+                ["photo1_recode.jpg", "photo2_recode.jpg"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

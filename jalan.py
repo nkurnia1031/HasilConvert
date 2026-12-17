@@ -2920,10 +2920,13 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
                 first_dir = relative_source.split("/", 1)[0]
                 child = first_dir if "/" in relative_source else None
+                defer_folder_image = event.stage == "image" and not checkpoint.single_file
                 with checkpoint.lock:
                     if checkpoint.single_file:
                         checkpoint.terminal_paths.add(relative_source)
-                    if payload_path:
+                    if defer_folder_image:
+                        checkpoint.all_source_paths.add(relative_source)
+                    elif payload_path:
                         _store_checkpoint_payload(
                             checkpoint,
                             payload_path,
@@ -2936,7 +2939,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             checkpoint.child_done.get(child, 0) + 1
                         )
                         expected = checkpoint.child_expected.get(child, 0)
-                        if expected and checkpoint.child_done[child] >= expected:
+                        if (
+                            not defer_folder_image
+                            and expected
+                            and checkpoint.child_done[child] >= expected
+                        ):
                             _finalize_checkpoint_child(checkpoint, child)
             except Exception as error:
                 backup_failed[0] = True
@@ -3133,14 +3140,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             print(f"Error video: {error}", file=sys.__stdout__, flush=True)
                         if not interrupted[0]:
                             try:
-                                if image_compressor is img_compress.compress_images:
-                                    image_compressor(
-                                        target_path,
-                                        progress_callback=_on_progress,
-                                        archive=not backup,
-                                    )
-                                else:
-                                    image_compressor(target_path, progress_callback=_on_progress)
+                                image_compressor(target_path, progress_callback=_on_progress)
                             except KeyboardInterrupt:
                                 _mark_interrupted()
                             except Exception as error:
