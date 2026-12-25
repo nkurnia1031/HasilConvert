@@ -2143,6 +2143,118 @@ class JalanTests(unittest.TestCase):
                 ["photo1_recode.jpg", "photo2_recode.jpg"],
             )
 
+    def test_backup_loose_files_ignores_leftover_subfolders_in_work_dir(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            work_dir = root / "colab_belum"
+            backup_root = root / "drive_colab"
+            work_dir.mkdir()
+            backup_root.mkdir()
+            (work_dir / "sub_a").mkdir()
+            (work_dir / "sub_b" / "nested").mkdir(parents=True)
+
+            sevenz_calls = []
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                sevenz_calls.append(cmd)
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(jalan, "run_7z", side_effect=fake_7z):
+                ok, moved = jalan._backup_loose_files(
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    quiet=True,
+                    password="secret",
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(moved, [])
+            self.assertEqual(sevenz_calls, [])
+            self.assertFalse((backup_root / "group 1.7z.001").exists())
+
+    def test_pipeline_does_not_create_root_group_archive_when_subfolders_flush_at_end(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            sub_a = source_dir / "sub_a"
+            sub_b = source_dir / "sub_b"
+            sub_a.mkdir(parents=True)
+            sub_b.mkdir(parents=True)
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("root_bug_secret\n", encoding="utf-8")
+
+            # sub_a: arsip + file lepas di dalam subfolder
+            (sub_a / "101.7z.001").write_bytes(b"a1")
+            (sub_a / "note.txt").write_bytes(b"hello")
+            # sub_b: arsip valid + arsip berpart tidak lengkap sehingga flush di akhir
+            (sub_b / "201.7z.001").write_bytes(b"b1")
+            (sub_b / "202.7z.001").write_bytes(b"b2")
+            (sub_b / "202.7z.003").write_bytes(b"b3")
+
+            def fake_extract(filepath, password=None, interactive=True, quiet=False):
+                base_name = jalan.extract.get_extract_folder_name(os.path.basename(filepath))
+                out_dir = Path(filepath).parent / base_name
+                out_dir.mkdir(exist_ok=True)
+                (out_dir / f"{base_name}.mp4").write_bytes(b"v" * 200)
+                os.remove(filepath)
+                return True
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).glob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fake_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertTrue((backup_root / "sub_a" / "group 1.7z.001").is_file())
+            self.assertTrue((backup_root / "sub_b" / "group 1.7z.001").is_file())
+            self.assertFalse(
+                (backup_root / "group 1.7z.001").exists(),
+                "Tidak boleh ada group 1.7z.001 di root backup_root jika tidak ada file lepas di root sumber.",
+            )
+            self.assertFalse((work_dir / "sub_a").exists())
+            self.assertFalse((work_dir / "sub_b").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

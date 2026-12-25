@@ -1082,7 +1082,7 @@ def _is_archive_or_meta(filename):
     return lower.endswith(".7z") or ".7z." in lower
 
 
-def group_items_by_size(root_path, max_bytes=MAX_GROUP_BYTES):
+def group_items_by_size(root_path, max_bytes=MAX_GROUP_BYTES, files_only=False):
     abs_root = os.path.abspath(root_path)
     if not os.path.isdir(abs_root):
         return []
@@ -1093,6 +1093,8 @@ def group_items_by_size(root_path, max_bytes=MAX_GROUP_BYTES):
             continue
         item_path = os.path.join(abs_root, name)
         if os.path.isfile(item_path) and _is_archive_or_meta(name):
+            continue
+        if files_only and not os.path.isfile(item_path):
             continue
         if os.path.isdir(item_path) or os.path.isfile(item_path):
             items.append((name, item_path, _entry_size_bytes(item_path)))
@@ -1233,7 +1235,9 @@ def archive_and_backup_path(root_path, backup_root=DRIVE_BACKUP_DIR,
 
 def _backup_loose_files(work_dir, backup_root=DRIVE_BACKUP_DIR,
                         max_bytes=MAX_GROUP_BYTES, quiet=False, password=None):
-    loose_groups = group_items_by_size(work_dir, max_bytes=max_bytes)
+    loose_groups = group_items_by_size(
+        work_dir, max_bytes=max_bytes, files_only=True
+    )
     if not loose_groups:
         return True, []
     if not compress_groups_with_7z(
@@ -2997,11 +3001,23 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             parent_checkpoints[parent_name] = cp
         return cp
 
+    def _remove_empty_parent_work_dir(parent_name):
+        parent_work_path = os.path.join(work_dir, parent_name)
+        if not os.path.isdir(parent_work_path):
+            return
+        for current_root, directories, files in os.walk(parent_work_path, topdown=False):
+            if not files and not directories:
+                try:
+                    os.rmdir(current_root)
+                except OSError:
+                    pass
+
     def _flush_remaining_parent_checkpoints():
         for parent_name in list(parent_checkpoints):
             cp = parent_checkpoints.pop(parent_name)
             with cp.lock:
                 _flush_parent_checkpoint(cp, unit_complete=False)
+            _remove_empty_parent_work_dir(parent_name)
 
     try:
         while True:
@@ -3173,13 +3189,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             with checkpoint.lock:
                                 _flush_parent_checkpoint(checkpoint, unit_complete=False)
                             parent_checkpoints.pop(parent_folder, None)
-                            parent_work_path = os.path.join(work_dir, parent_folder)
-                            if os.path.isdir(parent_work_path):
-                                try:
-                                    if not os.listdir(parent_work_path):
-                                        os.rmdir(parent_work_path)
-                                except OSError:
-                                    pass
+                            _remove_empty_parent_work_dir(parent_folder)
                     else:
                         with checkpoint.lock:
                             _flush_checkpoint(checkpoint, unit_complete=child_ok)
@@ -3323,6 +3333,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 _flush_parent_checkpoint(single_checkpoint, unit_complete=False)
                                 if parent_unit_counts[parent_folder] <= 0:
                                     parent_checkpoints.pop(parent_folder, None)
+                                    _remove_empty_parent_work_dir(parent_folder)
                         else:
                             _flush_checkpoint(single_checkpoint, unit_complete=file_ok)
                     active_checkpoint[0] = None
