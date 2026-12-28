@@ -1482,6 +1482,44 @@ def _is_non_owner_drive_source(source_dir):
     return False
 
 
+def _source_parent_folder(rel_name):
+    if not rel_name or "/" not in rel_name:
+        return None
+    return rel_name.rsplit("/", 1)[0]
+
+
+def _collect_dir_source_units(source_dir, rel_dir):
+    full_path = os.path.join(source_dir, *rel_dir.split("/"))
+    sub_results = []
+    direct_grouped = {}
+    has_direct_archives = False
+    for sub_name in sorted(os.listdir(full_path)):
+        if sub_name.startswith("."):
+            continue
+        sub_path = os.path.join(full_path, sub_name)
+        rel_name = f"{rel_dir}/{sub_name}"
+        if os.path.isdir(sub_path):
+            sub_results.append(_collect_dir_source_units(source_dir, rel_name))
+        elif os.path.isfile(sub_path):
+            kind, key = _archive_group_key(sub_name)
+            if kind == "archive":
+                has_direct_archives = True
+            direct_grouped.setdefault((kind, key), []).append(rel_name)
+
+    tree_has_archives = has_direct_archives or any(
+        sub_has_archives for sub_has_archives, _ in sub_results
+    )
+    if not tree_has_archives:
+        return False, [("dir", [rel_dir])]
+
+    collected = []
+    for _, sub_units in sub_results:
+        collected.extend(sub_units)
+    for (kind, _), rel_names in direct_grouped.items():
+        collected.append((kind, sorted(rel_names)))
+    return True, collected
+
+
 def _group_source_entries(source_dir):
     if not os.path.isdir(source_dir):
         return []
@@ -1492,28 +1530,8 @@ def _group_source_entries(source_dir):
             continue
         full_path = os.path.join(source_dir, name)
         if os.path.isdir(full_path):
-            sub_dirs = []
-            sub_grouped = {}
-            has_archives = False
-            for sub_name in sorted(os.listdir(full_path)):
-                if sub_name.startswith("."):
-                    continue
-                sub_path = os.path.join(full_path, sub_name)
-                rel_name = f"{name}/{sub_name}"
-                if os.path.isdir(sub_path):
-                    sub_dirs.append(rel_name)
-                elif os.path.isfile(sub_path):
-                    kind, key = _archive_group_key(sub_name)
-                    if kind == "archive":
-                        has_archives = True
-                    sub_grouped.setdefault((kind, key), []).append(rel_name)
-            if has_archives:
-                for rel_dir in sub_dirs:
-                    units.append(("dir", [rel_dir]))
-                for (kind, _), rel_names in sub_grouped.items():
-                    units.append((kind, sorted(rel_names)))
-            else:
-                units.append(("dir", [name]))
+            _, dir_units = _collect_dir_source_units(source_dir, name)
+            units.extend(dir_units)
         elif os.path.isfile(full_path):
             kind, key = _archive_group_key(name)
             grouped_files.setdefault((kind, key), []).append(name)
@@ -1910,11 +1928,15 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 elif os.path.exists(item_path):
                     os.remove(item_path)
             cleaned_source_names.add(name)
-            if "/" in name:
-                parent_dirs.add(name.split("/", 1)[0])
+            ancestor = _source_parent_folder(name)
+            while ancestor:
+                parent_dirs.add(ancestor)
+                ancestor = _source_parent_folder(ancestor)
         if not move_source_to_done:
-            for parent_name in sorted(parent_dirs):
-                parent_path = os.path.join(source_dir, parent_name)
+            for parent_name in sorted(
+                parent_dirs, key=lambda p: (-p.count("/"), p)
+            ):
+                parent_path = os.path.join(source_dir, *parent_name.split("/"))
                 if os.path.isdir(parent_path):
                     try:
                         if not os.listdir(parent_path):
@@ -1971,6 +1993,13 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         pass
                     break
 
+    def _pending_payload_path(checkpoint, archive_rel):
+        parts = []
+        if checkpoint.folder_name:
+            parts.extend(checkpoint.folder_name.split("/"))
+        parts.extend(archive_rel.split("/"))
+        return os.path.join(pending_root, *parts)
+
     def _queue_checkpoint_batch(entries, destination, checkpoint,
                                 complete_children=(), unit_complete=False,
                                 completed_source_units=None):
@@ -1980,7 +2009,15 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         job_dir = os.path.join(uploading_dir, job_id)
         upload_path = os.path.join(job_dir, "payload")
         os.makedirs(upload_path, exist_ok=True)
-        destination_child = destination.split("/")[-1] if "/" in destination else None
+        if (
+            checkpoint.folder_name
+            and destination.startswith(checkpoint.folder_name + "/")
+        ):
+            destination_child = destination[len(checkpoint.folder_name) + 1:]
+        elif not checkpoint.folder_name and "/" in destination:
+            destination_child = destination.split("/")[-1]
+        else:
+            destination_child = None
         files = []
         completed_child_paths = {
             child: checkpoint.children.get(child, {}).get("all_paths", [])
@@ -2002,7 +2039,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 prefix_with_sep = destination_child + "/"
                 if pack_rel.startswith(prefix_with_sep):
                     pack_rel = pack_rel[len(prefix_with_sep):]
-            source_path = os.path.join(pending_root, *archive_rel.split("/"))
+            source_path = _pending_payload_path(checkpoint, archive_rel)
             target_file = os.path.join(upload_path, pack_rel)
             os.makedirs(os.path.dirname(target_file), exist_ok=True)
             if not os.path.isfile(source_path):
@@ -2074,7 +2111,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             source_path, checkpoint.target_path
         ).replace(os.sep, "/")
         child = source_rel.split("/", 1)[0] if "/" in source_rel else None
-        target = os.path.join(pending_root, *archive_rel.split("/"))
+        target = _pending_payload_path(checkpoint, archive_rel)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         if os.path.exists(target):
             return
@@ -2273,9 +2310,13 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     continue
                 if kind == "archive" and names:
                     first_name = names[0]
-                    arc_parent = first_name.split("/", 1)[0] if "/" in first_name else None
+                    arc_parent = _source_parent_folder(first_name)
                     _, arc_key = _archive_group_key(os.path.basename(first_name))
-                    src_scan_dir = os.path.join(source_dir, arc_parent) if arc_parent else source_dir
+                    src_scan_dir = (
+                        os.path.join(source_dir, *arc_parent.split("/"))
+                        if arc_parent
+                        else source_dir
+                    )
                     sibling_basenames = _find_sibling_archive_parts(src_scan_dir, arc_key)
                     if sibling_basenames:
                         refreshed = [
@@ -2358,6 +2399,30 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         deferred_archives = {}
         retry_serial = [0]
 
+        def _extract_nested_archives_recursively(root_dir):
+            attempted = set()
+            while True:
+                found_any = False
+                for walk_root, dirs, files in os.walk(root_dir):
+                    dirs.sort()
+                    for filename in sorted(files):
+                        if not extract.is_main_part(filename):
+                            continue
+                        fpath = os.path.join(walk_root, filename)
+                        norm_fpath = os.path.normcase(os.path.abspath(fpath))
+                        if norm_fpath in attempted or not os.path.isfile(fpath):
+                            continue
+                        attempted.add(norm_fpath)
+                        found_any = True
+                        extractor(
+                            fpath,
+                            password=password,
+                            interactive=False,
+                            quiet=quiet,
+                        )
+                if not found_any:
+                    break
+
         def _attempt_archive_extract(idx, part_paths, source_names, parent_folder,
                                      archive_key, allow_defer=True, is_retry=False):
             retry_serial[0] += 1
@@ -2391,8 +2456,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 )
                 extracted_src = os.path.join(job_dir, base_name)
                 if ok and os.path.isdir(extracted_src):
+                    _extract_nested_archives_recursively(extracted_src)
                     target_dir = (
-                        os.path.join(work_dir, parent_folder, base_name)
+                        os.path.join(work_dir, *parent_folder.split("/"), base_name)
                         if parent_folder
                         else os.path.join(work_dir, base_name)
                     )
@@ -2412,7 +2478,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     return True
 
             fallback_root = (
-                os.path.join(work_dir, parent_folder)
+                os.path.join(work_dir, *parent_folder.split("/"))
                 if parent_folder
                 else work_dir
             )
@@ -2447,12 +2513,18 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
             # Final fallback: bersihkan salinan kerja sementara (sumber di Drive tetap aman)
             shutil.rmtree(job_dir, ignore_errors=True)
-            if parent_folder and os.path.isdir(fallback_root):
-                try:
-                    if not os.listdir(fallback_root):
-                        os.rmdir(fallback_root)
-                except OSError:
-                    pass
+            ancestor = parent_folder
+            while ancestor:
+                ancestor_path = os.path.join(work_dir, *ancestor.split("/"))
+                if os.path.isdir(ancestor_path):
+                    try:
+                        if not os.listdir(ancestor_path):
+                            os.rmdir(ancestor_path)
+                        else:
+                            break
+                    except OSError:
+                        break
+                ancestor = _source_parent_folder(ancestor)
             with dashboard._lock:
                 dashboard.extract_done += 1
                 dashboard.live_extract_bytes = 0
@@ -2471,9 +2543,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     break
                 idx, kind, ready_paths, source_names = item
                 parent_folder = (
-                    source_names[0].split("/", 1)[0]
-                    if (source_names and "/" in source_names[0])
-                    else None
+                    _source_parent_folder(source_names[0]) if source_names else None
                 )
                 try:
                     if kind == "archive":
@@ -2505,17 +2575,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         )
                     elif kind == "dir":
                         dir_path = ready_paths[0]
-                        for root, _, files in os.walk(dir_path):
-                            for filename in sorted(files):
-                                if extract.is_main_part(filename):
-                                    fpath = os.path.join(root, filename)
-                                    if os.path.isfile(fpath):
-                                        extractor(
-                                            fpath,
-                                            password=password,
-                                            interactive=False,
-                                            quiet=quiet,
-                                        )
+                        _extract_nested_archives_recursively(dir_path)
                         with dashboard._lock:
                             dashboard.extract_done += 1
                             dashboard.live_extract_bytes = 0
@@ -2542,7 +2602,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     fallback_root = info["fallback_root"]
                     os.makedirs(fallback_root, exist_ok=True)
                     src_scan_dir = (
-                        os.path.join(source_dir, parent_folder)
+                        os.path.join(source_dir, *parent_folder.split("/"))
                         if parent_folder
                         else source_dir
                     )
@@ -2985,32 +3045,42 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     parent_checkpoints = {}
     parent_unit_counts = {}
     for _, names in units:
-        if names and "/" in names[0]:
-            parent_name = names[0].split("/", 1)[0]
-            if _source_unit_key(names) not in saved_units:
-                parent_unit_counts[parent_name] = parent_unit_counts.get(parent_name, 0) + 1
+        parent_name = _source_parent_folder(names[0]) if names else None
+        if parent_name and _source_unit_key(names) not in saved_units:
+            parent_unit_counts[parent_name] = parent_unit_counts.get(parent_name, 0) + 1
 
     def _get_or_create_parent_checkpoint(parent_name, unit):
         cp = parent_checkpoints.get(parent_name)
         if cp is None:
             cp = ConversionCheckpoint(
                 source_unit=unit,
-                target_path=os.path.join(work_dir, parent_name),
+                target_path=os.path.join(work_dir, *parent_name.split("/")),
                 folder_name=parent_name,
             )
             parent_checkpoints[parent_name] = cp
         return cp
 
     def _remove_empty_parent_work_dir(parent_name):
-        parent_work_path = os.path.join(work_dir, parent_name)
-        if not os.path.isdir(parent_work_path):
-            return
-        for current_root, directories, files in os.walk(parent_work_path, topdown=False):
-            if not files and not directories:
+        parent_work_path = os.path.join(work_dir, *parent_name.split("/"))
+        if os.path.isdir(parent_work_path):
+            for current_root, _, _ in os.walk(parent_work_path, topdown=False):
                 try:
-                    os.rmdir(current_root)
+                    if not os.listdir(current_root):
+                        os.rmdir(current_root)
                 except OSError:
                     pass
+        ancestor = _source_parent_folder(parent_name)
+        while ancestor:
+            ancestor_path = os.path.join(work_dir, *ancestor.split("/"))
+            if os.path.isdir(ancestor_path):
+                try:
+                    if not os.listdir(ancestor_path):
+                        os.rmdir(ancestor_path)
+                    else:
+                        break
+                except OSError:
+                    break
+            ancestor = _source_parent_folder(ancestor)
 
     def _flush_remaining_parent_checkpoints():
         for parent_name in list(parent_checkpoints):
@@ -3031,9 +3101,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 fingerprint=source_fingerprint,
             )
             parent_folder = (
-                source_names[0].split("/", 1)[0]
-                if (source_names and "/" in source_names[0])
-                else None
+                _source_parent_folder(source_names[0]) if source_names else None
             )
             if kind == "dir":
                 folder_name = os.path.basename(target_path)

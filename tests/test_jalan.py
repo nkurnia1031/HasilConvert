@@ -2255,6 +2255,141 @@ class JalanTests(unittest.TestCase):
             self.assertFalse((work_dir / "sub_a").exists())
             self.assertFalse((work_dir / "sub_b").exists())
 
+    def test_group_source_entries_recursively_splits_nested_archives_and_keeps_plain_dirs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "utama261228" / "group_1").mkdir(parents=True)
+            (root / "utama261228" / "group2").mkdir(parents=True)
+            (root / "utama261228v2" / "group_1").mkdir(parents=True)
+            (root / "album_biasa" / "sub_1").mkdir(parents=True)
+
+            (root / "utama261228" / "group_1" / "101.7z.001").write_bytes(b"a")
+            (root / "utama261228" / "group_1" / "101.7z.002").write_bytes(b"b")
+            (root / "utama261228" / "group2" / "101.7z.001").write_bytes(b"c")
+            (root / "utama261228v2" / "group_1" / "201.7z.001").write_bytes(b"d")
+            (root / "album_biasa" / "sub_1" / "clip.mp4").write_bytes(b"v")
+
+            units = jalan._group_source_entries(str(root))
+            self.assertEqual(
+                units,
+                [
+                    ("dir", ["album_biasa"]),
+                    ("archive", ["utama261228/group2/101.7z.001"]),
+                    (
+                        "archive",
+                        [
+                            "utama261228/group_1/101.7z.001",
+                            "utama261228/group_1/101.7z.002",
+                        ],
+                    ),
+                    ("archive", ["utama261228v2/group_1/201.7z.001"]),
+                ],
+            )
+
+    def test_pipeline_handles_nested_archive_subfolders_same_names_recursive_extract_and_cleanup(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+
+            g1 = source_dir / "utama261228" / "group_1"
+            g2 = source_dir / "utama261228" / "group2"
+            v2_g1 = source_dir / "utama261228v2" / "group_1"
+            g1.mkdir(parents=True)
+            g2.mkdir(parents=True)
+            v2_g1.mkdir(parents=True)
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("nested_secret\n", encoding="utf-8")
+
+            # Nama arsip sama (101.7z.001) di dua subfolder berbeda, dan salah satunya punya nested zip
+            (g1 / "101.7z.001").write_bytes(b"has_nested_zip")
+            (g2 / "101.7z.001").write_bytes(b"plain_content")
+            (v2_g1 / "201.7z.001").write_bytes(b"v2_content")
+
+            payloads_by_group = []
+
+            def fake_extract(filepath, password=None, interactive=True, quiet=False):
+                p = Path(filepath)
+                data = p.read_bytes()
+                base_name = jalan.extract.get_extract_folder_name(p.name)
+                out_dir = p.parent / base_name
+                out_dir.mkdir(exist_ok=True)
+                if data == b"has_nested_zip":
+                    (out_dir / "inner.zip").write_bytes(b"inner_payload")
+                elif data == b"inner_payload":
+                    (out_dir / "deep_clip.mp4").write_bytes(b"v" * 200)
+                elif data == b"plain_content":
+                    (out_dir / "other_clip.mp4").write_bytes(b"v" * 200)
+                else:
+                    (out_dir / "v2_clip.mp4").write_bytes(b"v" * 200)
+                p.unlink()
+                return True
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).rglob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                group_dir = Path(cwd, cmd[3])
+                rels = sorted(
+                    f.relative_to(group_dir).as_posix()
+                    for f in group_dir.rglob("*")
+                    if f.is_file()
+                )
+                payloads_by_group.append(rels)
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(group_dir)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fake_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertTrue(
+                (backup_root / "utama261228" / "group_1" / "group 1.7z.001").is_file()
+            )
+            self.assertTrue(
+                (backup_root / "utama261228" / "group2" / "group 1.7z.001").is_file()
+            )
+            self.assertTrue(
+                (backup_root / "utama261228v2" / "group_1" / "group 1.7z.001").is_file()
+            )
+            self.assertFalse((backup_root / "group 1.7z.001").exists())
+            self.assertIn(["101/inner/deep_clip.mp4"], payloads_by_group)
+            self.assertIn(["101/other_clip.mp4"], payloads_by_group)
+            self.assertIn(["201/v2_clip.mp4"], payloads_by_group)
+            self.assertFalse((source_dir / "utama261228").exists())
+            self.assertFalse((source_dir / "utama261228v2").exists())
+            self.assertFalse((work_dir / "utama261228").exists())
+            self.assertFalse((work_dir / "utama261228v2").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
