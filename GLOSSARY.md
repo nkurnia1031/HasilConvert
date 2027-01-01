@@ -21,3 +21,12 @@ A completed or preserved source item packaged in a 7z group and recorded in the 
 
 **Bagian volume 7z**:
 One file in a split 7z archive; all parts are needed to restore that archive.
+
+## Video quality
+
+**Resolusi standar 720p**:
+The normalized video target where the shortest display side is 720 pixels (preserving orientation for both landscape and portrait videos).
+
+**Upscale Real-ESRGAN**:
+AI super-resolution applied on Colab CUDA GPUs to videos whose shortest display side is below **Resolusi standar 720p**, then encoded to HEVC without the 30% size-reduction rejection rule.
+

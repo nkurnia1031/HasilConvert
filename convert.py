@@ -1,5 +1,6 @@
 import argparse
 import glob
+import json
 import os
 import shutil
 import signal
@@ -14,6 +15,8 @@ from typing import Callable, Optional
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+
+import video_upscale
 
 try:
     from media_progress import ProgressCallback, emit_progress
@@ -176,38 +179,52 @@ def _has_scale_cuda():
         return False
 
 
-def _build_gpu_video_args(gpu_info, cuda_mode="full"):
+def _nvenc_hevc_opts(encoder="hevc_nvenc"):
+    return [
+        "-c:v", encoder, "-preset", "p7", "-tune", "hq",
+        "-rc", "vbr", "-cq", "29", "-b:v", "0",
+        "-multipass", "fullres", "-rc-lookahead", "32",
+        "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
+        "-bf", "3", "-b_ref_mode", "middle",
+        "-tag:v", "hvc1", "-movflags", "+faststart",
+    ]
+
+
+def _scale_filter_expr(width=None, height=None, cuda=False,
+                       target_short_side=video_upscale.TARGET_SHORT_SIDE):
+    prefix = "scale_cuda" if cuda else "scale"
+    if width and height and height > width:
+        return f"{prefix}={target_short_side}:-2"
+    return f"{prefix}=-2:{target_short_side}"
+
+
+def _build_gpu_video_args(gpu_info, cuda_mode="full", width=None, height=None):
     backend = gpu_info["backend"]
     encoder = gpu_info["encoder"]
+    scale_cpu = _scale_filter_expr(width, height, cuda=False)
+    scale_gpu = _scale_filter_expr(width, height, cuda=True)
     if backend == "nvenc":
-        nvenc_opts = [
-            "-c:v", encoder, "-preset", "p7", "-tune", "hq",
-            "-rc", "vbr", "-cq", "29", "-b:v", "0",
-            "-multipass", "fullres", "-rc-lookahead", "32",
-            "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
-            "-bf", "3", "-b_ref_mode", "middle",
-            "-tag:v", "hvc1", "-movflags", "+faststart",
-        ]
+        nvenc_opts = _nvenc_hevc_opts(encoder)
         if cuda_mode == "full":
             return (
                 ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
-                ["-vf", "scale_cuda=-2:720", *nvenc_opts],
+                ["-vf", scale_gpu, *nvenc_opts],
             )
         if cuda_mode == "nvdec":
             return (
                 ["-hwaccel", "cuda"],
-                [*nvenc_opts, "-vf", "scale=-2:720"],
+                [*nvenc_opts, "-vf", scale_cpu],
             )
-        return ([], [*nvenc_opts, "-vf", "scale=-2:720"])
+        return ([], [*nvenc_opts, "-vf", scale_cpu])
     if backend == "vaapi":
         device = gpu_info.get("device", "/dev/dri/renderD128")
-        return ["-vaapi_device", device], ["-vf", "scale=-2:720,format=nv12,hwupload", "-c:v", encoder, "-qp", "23"]
+        return ["-vaapi_device", device], ["-vf", f"{scale_cpu},format=nv12,hwupload", "-c:v", encoder, "-qp", "23"]
     if backend == "qsv":
-        return [], ["-c:v", encoder, "-preset", "veryfast", "-global_quality", "23", "-vf", "scale=-2:720"]
+        return [], ["-c:v", encoder, "-preset", "veryfast", "-global_quality", "23", "-vf", scale_cpu]
     if backend == "amf":
-        return [], ["-c:v", encoder, "-quality", "speed", "-qp_i", "23", "-qp_p", "23", "-vf", "scale=-2:720"]
+        return [], ["-c:v", encoder, "-quality", "speed", "-qp_i", "23", "-qp_p", "23", "-vf", scale_cpu]
     if backend == "videotoolbox":
-        return [], ["-c:v", encoder, "-q:v", "65", "-vf", "scale=-2:720"]
+        return [], ["-c:v", encoder, "-q:v", "65", "-vf", scale_cpu]
     raise ValueError(f"Unsupported GPU backend: {backend}")
 
 
@@ -503,6 +520,101 @@ def get_video_duration(video_file, low_priority=True):
     return duration if duration > 0 else None
 
 
+def _parse_frame_rate(raw_rate):
+    if not raw_rate or raw_rate in ("0/0", "N/A"):
+        return None
+    if "/" in raw_rate:
+        num_str, den_str = raw_rate.split("/", 1)
+        try:
+            num = float(num_str)
+            den = float(den_str)
+            if den > 0 and num > 0:
+                return num / den
+        except ValueError:
+            return None
+        return None
+    try:
+        value = float(raw_rate)
+        return value if value > 0 else None
+    except ValueError:
+        return None
+
+
+def probe_video_stream(video_file, low_priority=True):
+    base_cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries",
+        "stream=width,height,r_frame_rate,avg_frame_rate:stream_tags=rotate:stream_side_data=rotation",
+        "-of", "json", video_file,
+    ]
+    if low_priority:
+        probe_command, probe_kwargs = low_priority_command(base_cmd)
+    else:
+        probe_command, probe_kwargs = base_cmd, {}
+    try:
+        probe = subprocess.run(
+            probe_command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **probe_kwargs,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if probe.returncode != 0 or not probe.stdout:
+        return None
+    try:
+        payload = json.loads(probe.stdout)
+    except ValueError:
+        return None
+    streams = payload.get("streams") or []
+    if not streams:
+        return None
+    stream = streams[0]
+    try:
+        width = int(stream.get("width") or 0)
+        height = int(stream.get("height") or 0)
+    except (TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+
+    rotation = 0
+    tags = stream.get("tags") or {}
+    if "rotate" in tags:
+        try:
+            rotation = int(float(tags["rotate"]))
+        except (TypeError, ValueError):
+            rotation = 0
+    for side in stream.get("side_data_list") or []:
+        if "rotation" in side:
+            try:
+                rotation = int(float(side["rotation"]))
+                break
+            except (TypeError, ValueError):
+                pass
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+
+    fps = (
+        _parse_frame_rate(stream.get("avg_frame_rate"))
+        or _parse_frame_rate(stream.get("r_frame_rate"))
+    )
+    return {"width": width, "height": height, "fps": fps}
+
+
+def should_use_realesrgan(gpu_info, upscale=None):
+    if upscale is False:
+        return False
+    env_flag = os.environ.get("HASILCONVERT_UPSCALE", "").strip().lower()
+    if upscale is None and env_flag in ("0", "false", "no", "off"):
+        return False
+    has_cuda_gpu = bool(gpu_info and gpu_info.get("backend") == "nvenc")
+    if upscale is True or (upscale is None and env_flag in ("1", "true", "yes", "on")):
+        return has_cuda_gpu
+    return has_cuda_gpu and _is_colab()
+
+
 def find_video_files(source_folder):
     video_paths = []
     for root, dirs, files in os.walk(source_folder):
@@ -515,7 +627,7 @@ def find_video_files(source_folder):
 
 def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                       progress_callback: Optional[ProgressCallback] = None,
-                      gpu=None):
+                      gpu=None, upscale=None, upscale_model=None):
     gpu_info = detect_gpu() if gpu is None else (gpu or None)
     use_gpu = bool(gpu_info)
     if use_gpu or _is_colab():
@@ -547,13 +659,88 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
             print(f"Recode yang ada tidak valid ({reason}); mencoba ulang: {mp4_file}")
 
         use_nvenc = use_gpu and gpu_info["backend"] == "nvenc"
+        source_size = os.path.getsize(ts_file)
+        duration = None
+        if progress_callback is not None or source_size > 1024:
+            duration = get_video_duration(ts_file, low_priority=low_priority)
+
+        stream_info = None
+        if source_size > 1024 or use_gpu or progress_callback is not None:
+            stream_info = probe_video_stream(ts_file, low_priority=low_priority)
+        src_width = stream_info["width"] if stream_info else None
+        src_height = stream_info["height"] if stream_info else None
+        src_fps = stream_info["fps"] if stream_info else None
+
+        do_upscale = (
+            should_use_realesrgan(gpu_info, upscale=upscale)
+            and video_upscale.needs_upscale(src_width, src_height)
+        )
+
+        if do_upscale:
+            resolved_model = (
+                upscale_model
+                or os.environ.get("HASILCONVERT_UPSCALE_MODEL", "").strip()
+                or video_upscale.DEFAULT_UPSCALE_MODEL
+            )
+            target_w, target_h = video_upscale.compute_target_dimensions(src_width, src_height)
+            print(
+                f"Upscale Real-ESRGAN ({resolved_model}): "
+                f"{src_width}x{src_height} -> {target_w}x{target_h}"
+            )
+
+            def report_upscale_percent(percent):
+                emit_progress(
+                    progress_callback,
+                    ts_file,
+                    "video",
+                    "progress",
+                    percent=percent,
+                    operation="Upscale",
+                )
+
+            ok, err = video_upscale.upscale_video_to_hevc(
+                ts_file,
+                mp4_file,
+                width=src_width,
+                height=src_height,
+                fps=src_fps,
+                duration=duration,
+                model_name=resolved_model,
+                encoder_args=_nvenc_hevc_opts(gpu_info["encoder"]),
+                progress_callback=report_upscale_percent if progress_callback is not None else None,
+            )
+            if not ok:
+                print(f"Gagal upscale Real-ESRGAN {ts_file}: {err}")
+                emit_progress(progress_callback, ts_file, "video", "failed", percent=100)
+                return False
+
+            valid, reason = verify_mp4_file(
+                mp4_file,
+                threads,
+                progress_mode=progress_callback is not None,
+                low_priority=low_priority,
+                use_nvdec=use_nvenc,
+            )
+            if valid:
+                os.remove(ts_file)
+                print(f"File {ts_file} dihapus karena sudah berhasil di-upscale.")
+                emit_progress(progress_callback, ts_file, "video", "completed", percent=100)
+                return True
+            if os.path.exists(mp4_file):
+                try:
+                    os.remove(mp4_file)
+                except OSError:
+                    pass
+            print(f"Verifikasi gagal untuk {mp4_file}: {reason}")
+            emit_progress(progress_callback, ts_file, "video", "failed", percent=100)
+            return False
 
         def _build_encode_command(cuda_mode="cpu_decode", output_path=mp4_file,
                                   sample_start=None, sample_seconds=None,
                                   with_progress=True):
             if use_gpu:
                 input_args, video_args = _build_gpu_video_args(
-                    gpu_info, cuda_mode=cuda_mode
+                    gpu_info, cuda_mode=cuda_mode, width=src_width, height=src_height
                 )
                 cmd = ["ffmpeg", "-hide_banner", "-y", "-nostdin", "-fflags", "+genpts", *input_args]
                 if not with_progress:
@@ -582,18 +769,13 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 cmd.extend([
                     "-c:v", "libx265", "-preset", "veryfast",
                     "-x265-params", x265_params,
-                    "-vf", "scale=-2:720", "-crf", "23",
+                    "-vf", _scale_filter_expr(src_width, src_height, cuda=False), "-crf", "23",
                     "-c:a", "aac", "-b:a", "96k",
                 ])
             if with_progress and progress_callback is not None:
                 cmd.extend(["-progress", "pipe:1", "-stats_period", "0.25", "-nostats"])
             cmd.append(output_path)
             return cmd
-
-        source_size = os.path.getsize(ts_file)
-        duration = None
-        if progress_callback is not None or source_size > 1024:
-            duration = get_video_duration(ts_file, low_priority=low_priority)
 
         def report_seconds(seconds):
             percent = (
@@ -718,7 +900,7 @@ def _format_size(num_bytes):
 def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                          pause=0, cpu_quota=None,
                          progress_callback: Optional[ProgressCallback] = None,
-                         workers=None):
+                         workers=None, upscale=None, upscale_model=None):
     try:
         gpu_info = detect_gpu()
         if gpu_info:
@@ -766,6 +948,8 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                     cpu_quota,
                     progress_callback=progress_callback,
                     gpu=gpu_info or False,
+                    upscale=upscale,
+                    upscale_model=upscale_model,
                 )
 
             with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as executor:
@@ -780,6 +964,8 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                     cpu_quota,
                     progress_callback=progress_callback,
                     gpu=gpu_info or False,
+                    upscale=upscale,
+                    upscale_model=upscale_model,
                 )
                 # Jeda antar file supaya CPU sempat turun
                 if pause > 0:
@@ -820,6 +1006,25 @@ if __name__ == "__main__":
     parser.add_argument("-b", "--background", action="store_true",
                         help="jalankan di background dan tulis log ke convert.log")
     parser.add_argument("-s", "--suffix", default="recode")
+    upscale_group = parser.add_mutually_exclusive_group()
+    upscale_group.add_argument(
+        "--upscale",
+        action="store_true",
+        default=None,
+        help="aktifkan upscale Real-ESRGAN untuk video di bawah 720p (jika CUDA GPU tersedia)",
+    )
+    upscale_group.add_argument(
+        "--no-upscale",
+        dest="upscale",
+        action="store_false",
+        help="nonaktifkan upscale Real-ESRGAN",
+    )
+    parser.add_argument(
+        "--upscale-model",
+        default=None,
+        choices=sorted(video_upscale.MODEL_SPECS),
+        help=f"model Real-ESRGAN (default: {video_upscale.DEFAULT_UPSCALE_MODEL})",
+    )
     args = parser.parse_args()
 
     if args.background:
@@ -846,5 +1051,13 @@ if __name__ == "__main__":
     if cpu_quota is not None and cpu_quota <= 0:
         cpu_quota = None
 
-    convert_all_ts_files(args.source_folder, args.suffix, threads,
-                         args.pause, cpu_quota, workers=args.workers)
+    convert_all_ts_files(
+        args.source_folder,
+        args.suffix,
+        threads,
+        args.pause,
+        cpu_quota,
+        workers=args.workers,
+        upscale=args.upscale,
+        upscale_model=args.upscale_model,
+    )

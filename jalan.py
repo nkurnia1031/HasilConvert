@@ -3537,6 +3537,16 @@ def main():
         return
 
     _ensure_dependencies()
+    if "--upscale" in sys.argv:
+        os.environ["HASILCONVERT_UPSCALE"] = "1"
+    elif "--no-upscale" in sys.argv:
+        os.environ["HASILCONVERT_UPSCALE"] = "0"
+    for arg_idx, arg in enumerate(sys.argv[1:], start=1):
+        if arg == "--upscale-model" and arg_idx + 1 < len(sys.argv):
+            os.environ["HASILCONVERT_UPSCALE_MODEL"] = sys.argv[arg_idx + 1].strip()
+        elif arg.startswith("--upscale-model="):
+            os.environ["HASILCONVERT_UPSCALE_MODEL"] = arg.split("=", 1)[1].strip()
+
     if "--backup" in sys.argv:
         backup = True
     elif "--no-backup" in sys.argv:
@@ -3547,9 +3557,17 @@ def main():
 
     if "--pipeline" in sys.argv:
         idx = sys.argv.index("--pipeline")
-        positional = [
-            arg for arg in sys.argv[idx + 1:] if not arg.startswith("-")
-        ]
+        positional = []
+        skip_next = False
+        for arg in sys.argv[idx + 1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == "--upscale-model":
+                skip_next = True
+                continue
+            if not arg.startswith("-"):
+                positional.append(arg)
         source_dir = positional[0] if len(positional) >= 1 else "/content/drive/MyDrive/backup/colab_belum"
         work_dir = positional[1] if len(positional) >= 2 else "/content/colab_belum"
         password = _read_path_password(work_dir, extra_dirs=(source_dir,))

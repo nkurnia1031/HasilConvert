@@ -2390,6 +2390,41 @@ class JalanTests(unittest.TestCase):
             self.assertFalse((work_dir / "utama261228").exists())
             self.assertFalse((work_dir / "utama261228v2").exists())
 
+    def test_main_pipeline_parses_upscale_flags_without_breaking_positional_paths(self):
+        import sys
+
+        captured = {}
+
+        def fake_pipeline(source_dir, work_dir, **kwargs):
+            captured["source_dir"] = source_dir
+            captured["work_dir"] = work_dir
+            captured["upscale_env"] = os.environ.get("HASILCONVERT_UPSCALE")
+            captured["model_env"] = os.environ.get("HASILCONVERT_UPSCALE_MODEL")
+            return True
+
+        with patch.object(jalan, "_ensure_dependencies"), patch.object(
+            jalan, "run_colab_pipeline", side_effect=fake_pipeline
+        ), patch.dict(os.environ, {}, clear=True), patch.object(
+            sys,
+            "argv",
+            [
+                "jalan.py",
+                "--pipeline",
+                "--upscale-model",
+                "realesr-animevideov3",
+                "--no-upscale",
+                "/tmp/src_dir",
+                "/tmp/work_dir",
+                "--no-backup",
+            ],
+        ):
+            jalan.main()
+
+        self.assertEqual(captured["source_dir"], "/tmp/src_dir")
+        self.assertEqual(captured["work_dir"], "/tmp/work_dir")
+        self.assertEqual(captured["upscale_env"], "0")
+        self.assertEqual(captured["model_env"], "realesr-animevideov3")
+
 
 if __name__ == "__main__":
     unittest.main()

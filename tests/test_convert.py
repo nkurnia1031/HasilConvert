@@ -398,6 +398,155 @@ class ConvertTests(unittest.TestCase):
         self.assertIsNone(recorded["kwargs"]["cpu_quota"])
         self.assertFalse(recorded["kwargs"]["low_priority"])
 
+    def test_portrait_video_at_or_above_720p_scales_by_shortest_side_720(self):
+        recorded = {}
+
+        def encode(command, **kwargs):
+            recorded["command"] = command
+            Path(command[-1]).write_bytes(b"small")
+            return 0
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe":
+                if "-of" in command and "json" in command:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        stdout='{"streams":[{"width":1080,"height":1920,"avg_frame_rate":"30/1"}]}',
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="video\n", stderr=""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.object(convert, "detect_gpu", return_value=gpu_info), patch.object(
+            convert, "_has_scale_cuda", return_value=True
+        ), patch.object(
+            convert, "run_limited", side_effect=encode
+        ), patch.object(convert.subprocess, "run", side_effect=verify):
+            ok = convert.convert_ts_to_mp4(str(self.source), cpu_quota=None)
+
+        self.assertTrue(ok)
+        self.assertIn("scale_cuda=720:-2", recorded["command"])
+        self.assertNotIn("scale_cuda=-2:720", recorded["command"])
+
+    def test_colab_gpu_upscales_video_below_720p_and_bypasses_30_percent_limit(self):
+        self.source.write_bytes(b"a" * 5000)
+        upscale_calls = []
+
+        def fake_upscale(input_path, output_path, width, height, **kwargs):
+            upscale_calls.append((width, height, kwargs.get("model_name"), kwargs.get("encoder_args")))
+            # Output sengaja lebih besar dari sumber untuk memastikan cek 30% dilewati
+            Path(output_path).write_bytes(b"u" * 9000)
+            return True, ""
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe":
+                if "-of" in command and "json" in command:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        stdout='{"streams":[{"width":480,"height":854,"avg_frame_rate":"30/1"}]}',
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(command, 0, stdout="video\n", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        events = []
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.dict(os.environ, {"COLAB_GPU": "1"}), patch.object(
+            convert, "detect_gpu", return_value=gpu_info
+        ), patch.object(
+            convert.video_upscale, "upscale_video_to_hevc", side_effect=fake_upscale
+        ), patch.object(
+            convert, "run_limited"
+        ) as run_limited_mock, patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ):
+            ok = convert.convert_ts_to_mp4(
+                str(self.source), cpu_quota=None, progress_callback=events.append
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(len(upscale_calls), 1)
+        self.assertEqual(upscale_calls[0][:3], (480, 854, "realesr-general-x4v3"))
+        self.assertIn("hevc_nvenc", upscale_calls[0][3])
+        run_limited_mock.assert_not_called()
+        self.assertFalse(self.source.exists())
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(events[-1].status, "completed")
+
+    def test_colab_gpu_upscale_failure_marks_failed_and_preserves_source_without_fallback(self):
+        self.source.write_bytes(b"a" * 5000)
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe" and "-of" in command and "json" in command:
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    stdout='{"streams":[{"width":640,"height":360,"avg_frame_rate":"25/1"}]}',
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        events = []
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.dict(os.environ, {"COLAB_GPU": "1"}), patch.object(
+            convert, "detect_gpu", return_value=gpu_info
+        ), patch.object(
+            convert.video_upscale,
+            "upscale_video_to_hevc",
+            return_value=(False, "CUDA OOM"),
+        ), patch.object(
+            convert, "run_limited"
+        ) as run_limited_mock, patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ):
+            ok = convert.convert_ts_to_mp4(
+                str(self.source), cpu_quota=None, progress_callback=events.append
+            )
+
+        self.assertFalse(ok)
+        run_limited_mock.assert_not_called()
+        self.assertTrue(self.source.exists())
+        self.assertFalse(self.output.exists())
+        self.assertEqual(events[-1].status, "failed")
+
+    def test_non_colab_gpu_does_not_invoke_realesrgan_upscale(self):
+        def encode(command, **kwargs):
+            Path(command[-1]).write_bytes(b"encoded")
+            return 0
+
+        def verify(command, **kwargs):
+            if command[0] == "ffprobe":
+                if "-of" in command and "json" in command:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        stdout='{"streams":[{"width":640,"height":360,"avg_frame_rate":"30/1"}]}',
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(command, 0, stdout="video\n", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
+
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            convert, "detect_gpu", return_value=gpu_info
+        ), patch.object(
+            convert.video_upscale, "upscale_video_to_hevc"
+        ) as upscale_mock, patch.object(
+            convert, "run_limited", side_effect=encode
+        ) as run_limited_mock, patch.object(
+            convert.subprocess, "run", side_effect=verify
+        ):
+            ok = convert.convert_ts_to_mp4(str(self.source), cpu_quota=None)
+
+        self.assertTrue(ok)
+        upscale_mock.assert_not_called()
+        self.assertEqual(run_limited_mock.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
