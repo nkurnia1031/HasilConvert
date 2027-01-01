@@ -1475,6 +1475,16 @@ def _dir_contains_archive(dir_path):
     return False
 
 
+def _dir_has_files(dir_path):
+    if not os.path.isdir(dir_path):
+        return False
+    for _, dirs, files in os.walk(dir_path):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        if any(not f.startswith(".") for f in files):
+            return True
+    return False
+
+
 def _is_non_owner_drive_source(source_dir):
     for candidate in (os.path.abspath(source_dir), os.path.realpath(source_dir)):
         parts = [p.lower() for p in candidate.replace("\\", "/").split("/") if p]
@@ -1945,8 +1955,100 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         )
 
     pending_root = os.path.join(uploading_dir, ".pending")
+    had_pending_leftovers = _dir_has_files(pending_root)
     if backup:
         os.makedirs(pending_root, exist_ok=True)
+
+    ready_units_path = os.path.join(work_dir, ".ready_units.json")
+    ready_units_lock = threading.Lock()
+    try:
+        with open(ready_units_path, "r", encoding="utf-8") as ready_file:
+            loaded_ready = json.load(ready_file)
+            ready_units = loaded_ready if isinstance(loaded_ready, dict) else {}
+    except (OSError, ValueError):
+        ready_units = {}
+
+    def _save_ready_units_locked():
+        try:
+            tmp_path = f"{ready_units_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as out_file:
+                json.dump(ready_units, out_file)
+            os.replace(tmp_path, ready_units_path)
+        except OSError:
+            pass
+
+    def _mark_ready_local_unit(unit_key, fingerprint, ready_kind, ready_path):
+        if not unit_key or not ready_path:
+            return
+        try:
+            rel_path = os.path.relpath(ready_path, work_dir).replace(os.sep, "/")
+        except ValueError:
+            return
+        if rel_path.startswith("..") or rel_path == ".":
+            return
+        with ready_units_lock:
+            ready_units[unit_key] = {
+                "fingerprint": fingerprint,
+                "kind": ready_kind,
+                "path": rel_path,
+            }
+            _save_ready_units_locked()
+
+    def _clear_ready_local_unit(unit_key):
+        with ready_units_lock:
+            if unit_key in ready_units:
+                ready_units.pop(unit_key, None)
+                _save_ready_units_locked()
+
+    def _resolve_ready_local_unit(kind, names, expected_fingerprint):
+        unit_key = _source_unit_key(names)
+        with ready_units_lock:
+            entry = dict(ready_units.get(unit_key) or {})
+        if entry:
+            if entry.get("fingerprint") == expected_fingerprint and entry.get("path"):
+                candidate = os.path.join(work_dir, *entry["path"].split("/"))
+                entry_kind = entry.get("kind")
+                if entry_kind == "dir" and _dir_has_files(candidate) and not _dir_contains_archive(candidate):
+                    return "dir", candidate, False
+                if entry_kind == "file" and os.path.isfile(candidate):
+                    return "file", candidate, False
+                return None, None, False
+            return None, None, True
+
+        if had_pending_leftovers or not names:
+            return None, None, False
+
+        if kind == "archive":
+            main_name = next(
+                (n for n in names if extract.is_main_part(os.path.basename(n))),
+                names[0],
+            )
+            parent_folder = _source_parent_folder(main_name)
+            base_name = extract.get_extract_folder_name(os.path.basename(main_name))
+            candidate = (
+                os.path.join(work_dir, *parent_folder.split("/"), base_name)
+                if parent_folder
+                else os.path.join(work_dir, base_name)
+            )
+            any_part_in_work = any(
+                os.path.isfile(os.path.join(work_dir, *n.split("/"))) for n in names
+            )
+            if not any_part_in_work and _dir_has_files(candidate) and not _dir_contains_archive(candidate):
+                return "dir", candidate, False
+        elif kind == "dir" and len(names) == 1:
+            candidate = os.path.join(work_dir, *names[0].split("/"))
+            if _dir_has_files(candidate) and not _dir_contains_archive(candidate):
+                return "dir", candidate, False
+        elif kind == "file" and len(names) == 1:
+            candidate = os.path.join(work_dir, *names[0].split("/"))
+            src_file = os.path.join(source_dir, *names[0].split("/"))
+            if (
+                os.path.isfile(candidate)
+                and os.path.isfile(src_file)
+                and os.path.getsize(candidate) == os.path.getsize(src_file)
+            ):
+                return "file", candidate, False
+        return None, None, False
 
     move_source_to_done = _is_non_owner_drive_source(source_dir)
 
@@ -1999,6 +2101,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             os.rmdir(parent_path)
                     except OSError:
                         pass
+        _clear_ready_local_unit(_source_unit_key(names))
         return True
 
     def _ticker_worker():
@@ -2364,6 +2467,32 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         text_line=f"[resume] {idx}/{total_units}: dilewati, arsip terverifikasi"
                     )
                     continue
+
+                ready_kind, ready_local_path, stale_mismatch = _resolve_ready_local_unit(
+                    kind, names, source_fingerprints.get(unit_key)
+                )
+                if ready_kind and ready_local_path:
+                    local_bytes = _entry_size_bytes(ready_local_path)
+                    _mark_ready_local_unit(
+                        unit_key, source_fingerprints.get(unit_key), ready_kind, ready_local_path
+                    )
+                    with dashboard._lock:
+                        dashboard.copy_done += 1
+                        dashboard.copy_bytes += local_bytes
+                        dashboard.extract_done += 1
+                    dashboard.refresh(
+                        force=True,
+                        text_line=(
+                            f"[local] {idx}/{total_units}: sudah siap di workspace "
+                            f"({_format_size(local_bytes)}), langsung convert"
+                        ),
+                    )
+                    _enqueue_convert(ready_kind, ready_local_path, source_names=tuple(names))
+                    continue
+
+                if stale_mismatch:
+                    _clear_ready_local_unit(unit_key)
+
                 if kind == "archive" and names:
                     first_name = names[0]
                     arc_parent = _source_parent_folder(first_name)
@@ -2405,6 +2534,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     dst_item = os.path.join(work_dir, *name.split("/"))
                     os.makedirs(os.path.dirname(dst_item), exist_ok=True)
                     if os.path.isdir(stg_item):
+                        if stale_mismatch and os.path.isdir(dst_item):
+                            shutil.rmtree(dst_item)
                         _merge_move_dir(stg_item, dst_item)
                     else:
                         if os.path.exists(dst_item):
@@ -2436,6 +2567,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         )
                     )
                     if kind == "dir" and ready_paths:
+                        _mark_ready_local_unit(
+                            _source_unit_key(names),
+                            source_fingerprints.get(_source_unit_key(names)),
+                            "dir",
+                            ready_paths[0],
+                        )
                         _enqueue_convert("dir", ready_paths[0], source_names=tuple(names))
                     else:
                         for p in ready_paths:
@@ -2443,6 +2580,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                 tuple(names)
                                 if len(ready_paths) == 1 and names
                                 else (os.path.basename(p),)
+                            )
+                            _mark_ready_local_unit(
+                                _source_unit_key(file_source_names),
+                                source_fingerprints.get(_source_unit_key(file_source_names)),
+                                "file",
+                                p,
                             )
                             _enqueue_convert("file", p, source_names=file_source_names)
         except Exception as error:
@@ -2636,6 +2779,12 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             dashboard.extract_done += 1
                             dashboard.live_extract_bytes = 0
                         dashboard.refresh()
+                        _mark_ready_local_unit(
+                            _source_unit_key(source_names),
+                            source_fingerprints.get(_source_unit_key(source_names)),
+                            "dir",
+                            dir_path,
+                        )
                         _enqueue_convert("dir", dir_path, source_names=source_names)
                     else:
                         with dashboard._lock:

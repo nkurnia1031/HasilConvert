@@ -2541,6 +2541,171 @@ class JalanTests(unittest.TestCase):
             self.assertIn("[Convert] hd.mp4", log_content)
             self.assertIn("- Upscale      : 1 video", log_content)
 
+    def test_pipeline_reuses_already_extracted_archive_in_work_dir_without_recopy_or_reextract(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            worker_src = source_dir / "worker1"
+            worker_src.mkdir(parents=True)
+            (worker_src / "149.7z.001").write_bytes(b"archive-bytes")
+
+            # Simulasikan hasil extract sudah ada di workspace VM sebelum di-stop
+            extracted_local = work_dir / "worker1" / "149"
+            extracted_local.mkdir(parents=True)
+            (work_dir / ".pass").write_text("reuse_secret\n", encoding="utf-8")
+            (extracted_local / "clip.mp4").write_bytes(b"v" * 200)
+
+            converted = []
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).glob("*.mp4")):
+                    converted.append(item.name)
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fail_extract(*args, **kwargs):
+                raise AssertionError("Extractor tidak boleh dipanggil jika hasil extract sudah ada di workspace")
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(
+                jalan, "run_7z", side_effect=fake_7z
+            ), patch.object(
+                jalan.shutil, "copy2", side_effect=AssertionError("copy2 tidak boleh dipanggil")
+            ), redirect_stdout(io.StringIO()):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                    extractor=fail_extract,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(converted, ["clip.mp4"])
+            self.assertTrue((backup_root / "worker1" / "group 1.7z.001").is_file())
+            self.assertFalse(worker_src.exists())
+            log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
+            self.assertIn("sudah siap di workspace", log_content)
+
+    def test_pipeline_reuses_ready_non_archive_folder_and_recopies_if_fingerprint_changed(self):
+        import json
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            album_same = source_dir / "AlbumSame"
+            album_changed = source_dir / "AlbumChanged"
+            album_same.mkdir(parents=True)
+            album_changed.mkdir(parents=True)
+            (album_same / "same.mp4").write_bytes(b"v" * 200)
+            (album_changed / "fresh.mp4").write_bytes(b"v" * 200)
+
+            work_same = work_dir / "AlbumSame"
+            work_changed = work_dir / "AlbumChanged"
+            work_same.mkdir(parents=True)
+            work_changed.mkdir(parents=True)
+            (work_dir / ".pass").write_text("reuse_dir_secret\n", encoding="utf-8")
+            (work_same / "same.mp4").write_bytes(b"v" * 200)
+            (work_changed / "stale.mp4").write_bytes(b"v" * 200)
+
+            same_fp = jalan._source_fingerprint(str(source_dir), ["AlbumSame"])
+            (work_dir / ".ready_units.json").write_text(
+                json.dumps(
+                    {
+                        jalan._source_unit_key(["AlbumSame"]): {
+                            "fingerprint": same_fp,
+                            "kind": "dir",
+                            "path": "AlbumSame",
+                        },
+                        jalan._source_unit_key(["AlbumChanged"]): {
+                            "fingerprint": "outdated-fingerprint",
+                            "kind": "dir",
+                            "path": "AlbumChanged",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            copied_dirs = []
+            real_copytree = shutil.copytree
+
+            def spy_copytree(src, dst, *args, **kwargs):
+                copied_dirs.append(os.path.basename(src))
+                return real_copytree(src, dst, *args, **kwargs)
+
+            converted = []
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).glob("*.mp4")):
+                    converted.append(item.name)
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(ProgressEvent(str(item), "video", "completed", percent=100))
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(
+                jalan, "run_7z", side_effect=fake_7z
+            ), patch.object(
+                jalan.shutil, "copytree", side_effect=spy_copytree
+            ), redirect_stdout(io.StringIO()):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(copied_dirs, ["AlbumChanged"])
+            self.assertIn("same.mp4", converted)
+            self.assertIn("fresh.mp4", converted)
+            self.assertNotIn("stale.mp4", converted)
+
 
 if __name__ == "__main__":
     unittest.main()
