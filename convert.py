@@ -683,9 +683,18 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 or video_upscale.DEFAULT_UPSCALE_MODEL
             )
             target_w, target_h = video_upscale.compute_target_dimensions(src_width, src_height)
+            upscale_op = f"Upscale {src_width}x{src_height}->{target_w}x{target_h}"
             print(
                 f"Upscale Real-ESRGAN ({resolved_model}): "
                 f"{src_width}x{src_height} -> {target_w}x{target_h}"
+            )
+            emit_progress(
+                progress_callback,
+                ts_file,
+                "video",
+                "progress",
+                percent=0.0,
+                operation=upscale_op,
             )
 
             def report_upscale_percent(percent):
@@ -695,7 +704,7 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                     "video",
                     "progress",
                     percent=percent,
-                    operation="Upscale",
+                    operation=upscale_op,
                 )
 
             ok, err = video_upscale.upscale_video_to_hevc(
@@ -711,7 +720,9 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
             )
             if not ok:
                 print(f"Gagal upscale Real-ESRGAN {ts_file}: {err}")
-                emit_progress(progress_callback, ts_file, "video", "failed", percent=100)
+                emit_progress(
+                    progress_callback, ts_file, "video", "failed", percent=100, operation=upscale_op
+                )
                 return False
 
             valid, reason = verify_mp4_file(
@@ -724,7 +735,14 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
             if valid:
                 os.remove(ts_file)
                 print(f"File {ts_file} dihapus karena sudah berhasil di-upscale.")
-                emit_progress(progress_callback, ts_file, "video", "completed", percent=100)
+                emit_progress(
+                    progress_callback,
+                    ts_file,
+                    "video",
+                    "completed",
+                    percent=100,
+                    operation=upscale_op,
+                )
                 return True
             if os.path.exists(mp4_file):
                 try:
@@ -732,7 +750,9 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 except OSError:
                     pass
             print(f"Verifikasi gagal untuk {mp4_file}: {reason}")
-            emit_progress(progress_callback, ts_file, "video", "failed", percent=100)
+            emit_progress(
+                progress_callback, ts_file, "video", "failed", percent=100, operation=upscale_op
+            )
             return False
 
         def _build_encode_command(cuda_mode="cpu_decode", output_path=mp4_file,
@@ -783,7 +803,7 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                 if duration
                 else None
             )
-            operation = "Encode" if duration else f"Encode {seconds:.1f}s"
+            operation = "Convert" if duration else f"Convert {seconds:.1f}s"
             emit_progress(
                 progress_callback,
                 ts_file,
@@ -831,7 +851,9 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                             f"Dilewati: prediksi hasil tidak lebih kecil 30% dari asalnya "
                             f"(~{int(predicted_size)} vs {source_size} bytes)."
                         )
-                        emit_progress(progress_callback, ts_file, "video", "skipped", percent=100)
+                        emit_progress(
+                            progress_callback, ts_file, "video", "skipped", percent=100, operation="Convert"
+                        )
                         return True
             finally:
                 if os.path.exists(sample_path):
@@ -852,7 +874,9 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
 
         if rc != 0:
             print(f"Gagal konversi {ts_file} (ffmpeg code {rc}).")
-            emit_progress(progress_callback, ts_file, "video", "failed", percent=100)
+            emit_progress(
+                progress_callback, ts_file, "video", "failed", percent=100, operation="Convert"
+            )
             return False
 
         valid, reason = verify_mp4_file(
@@ -871,11 +895,15 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                     f"Dilewati: hasil recode tidak lebih kecil 30% dari asalnya "
                     f"({recode_size} vs {source_size} bytes)."
                 )
-                emit_progress(progress_callback, ts_file, "video", "skipped", percent=100)
+                emit_progress(
+                    progress_callback, ts_file, "video", "skipped", percent=100, operation="Convert"
+                )
                 return True
             os.remove(ts_file)
             print(f"File {ts_file} dihapus karena sudah berhasil dikonversi.")
-            emit_progress(progress_callback, ts_file, "video", "completed", percent=100)
+            emit_progress(
+                progress_callback, ts_file, "video", "completed", percent=100, operation="Convert"
+            )
             return True
         else:
             print(f"Verifikasi gagal untuk {mp4_file}: {reason}")

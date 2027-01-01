@@ -1,3 +1,4 @@
+import html
 import importlib
 import hashlib
 import json
@@ -1585,7 +1586,9 @@ class ColabLiveDisplay:
         self.done = 0
         self.skipped = 0
         self.failed = 0
+        self.upscaled = 0
         self.active_files = {}
+        self.active_operations = {}
         self.active_folder_info = ""
         self.active_folder_detail = ""
         self.before_bytes = 0
@@ -1631,6 +1634,14 @@ class ColabLiveDisplay:
             "</div>"
         )
 
+    def _active_file_entries(self):
+        entries = []
+        for path in sorted(self.active_files):
+            pct = float(self.active_files[path])
+            op = self.active_operations.get(path) or "Convert"
+            entries.append((os.path.basename(path), op, pct))
+        return entries
+
     def _render_html(self):
         processed = self.done + self.skipped + self.failed
         current_copy_bytes = self.copy_bytes + self.live_staging_bytes
@@ -1674,6 +1685,37 @@ class ColabLiveDisplay:
             if self.before_bytes > 0
             else 0.0
         )
+        upscale_note = f" (upscale {self.upscaled})" if self.upscaled else ""
+        active_entries = self._active_file_entries()
+        active_html = ""
+        if active_entries:
+            rows = []
+            for filename, op, pct in active_entries[:8]:
+                op_lower = op.lower()
+                if op_lower.startswith("upscale"):
+                    badge_bg = "#7c3aed"
+                elif op_lower.startswith("gambar") or op_lower.startswith("image"):
+                    badge_bg = "#059669"
+                else:
+                    badge_bg = "#2563eb"
+                rows.append(
+                    "<div style='display:flex;justify-content:space-between;align-items:center;"
+                    "gap:8px;font-size:11px;margin-top:4px;'>"
+                    "<div style='display:flex;align-items:center;gap:6px;min-width:0;'>"
+                    f"<span style='background:{badge_bg};color:#fff;padding:1px 6px;"
+                    f"border-radius:4px;font-size:10px;white-space:nowrap;'>{html.escape(op)}</span>"
+                    f"<span style='overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+                    f"color:#d1d5db;'>{html.escape(filename)}</span>"
+                    "</div>"
+                    f"<span style='color:#9ca3af;white-space:nowrap;'>{pct:.0f}%</span>"
+                    "</div>"
+                )
+            active_html = (
+                "<div style='margin-top:10px;padding-top:8px;border-top:1px solid #2e3444;'>"
+                "<div style='font-size:11px;color:#9ca3af;margin-bottom:2px;'>Sedang diproses:</div>"
+                + "".join(rows)
+                + "</div>"
+            )
         return (
             "<div style='font-family:ui-sans-serif,system-ui,sans-serif;background:#161922;"
             "color:#e5e7eb;border:1px solid #2e3444;border-radius:10px;padding:14px 16px;"
@@ -1702,9 +1744,10 @@ class ColabLiveDisplay:
             "<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px;"
             "padding-top:10px;border-top:1px solid #2e3444;font-size:12px;'>"
             f"<div><span style='color:#9ca3af;'>Media:</span> {self.videos_discovered} video, {self.images_discovered} gambar</div>"
-            f"<div><span style='color:#9ca3af;'>Status:</span> done {self.done} · skip {self.skipped} · fail {self.failed}</div>"
+            f"<div><span style='color:#9ca3af;'>Status:</span> done {self.done}{upscale_note} · skip {self.skipped} · fail {self.failed}</div>"
             f"<div><span style='color:#9ca3af;'>Ukuran:</span> {_format_size(self.before_bytes)} &rarr; {_format_size(current_after)} ({saved_pct:.1f}%)</div>"
             "</div>"
+            f"{active_html}"
             "</div>"
         )
 
@@ -1719,6 +1762,13 @@ class ColabLiveDisplay:
         )
         folder_part = f" | Aktif: {self.active_folder_info}" if self.active_folder_info else ""
         detail_part = f"\n{self.active_folder_detail}" if self.active_folder_detail else ""
+        active_entries = self._active_file_entries()
+        active_part = ""
+        if active_entries:
+            active_part = "\n" + "\n".join(
+                f"  - [{op}] {filename} ({pct:.0f}%)"
+                for filename, op, pct in active_entries
+            )
         return (
             f"[{self._elapsed_str()}] {self.phase} | "
             f"Copy {self.copy_done}/{self.total_units} ({_format_size(current_copy_bytes)}) | "
@@ -1729,6 +1779,7 @@ class ColabLiveDisplay:
             f"Upload {self.upload_done} ({self.upload_parts} arsip){folder_part} | "
             f"Ukuran {_format_size(self.before_bytes)} -> {_format_size(current_after)} ({saved_pct:.1f}%)"
             f"{detail_part}"
+            f"{active_part}"
         )
 
     def render_final_summary(self, grand_before, grand_after):
@@ -1738,17 +1789,22 @@ class ColabLiveDisplay:
             if grand_before > 0
             else 0.0
         )
-        return "\n".join(
+        lines = [
+            f"[{self._elapsed_str()}] Ringkasan akhir:",
+            f"- Copy Drive   : {self.copy_done}/{self.total_units} item ({_format_size(self.copy_bytes)})",
+            f"- Extract      : {self.extract_done}/{self.total_units} item",
+            f"- Convert      : {processed}/{self.files_discovered} file (done:{self.done} skip:{self.skipped} fail:{self.failed})",
+        ]
+        if self.upscaled > 0:
+            lines.append(f"- Upscale      : {self.upscaled} video")
+        lines.extend(
             [
-                f"[{self._elapsed_str()}] Ringkasan akhir:",
-                f"- Copy Drive   : {self.copy_done}/{self.total_units} item ({_format_size(self.copy_bytes)})",
-                f"- Extract      : {self.extract_done}/{self.total_units} item",
-                f"- Convert      : {processed}/{self.files_discovered} file (done:{self.done} skip:{self.skipped} fail:{self.failed})",
                 f"- Grouping 7z  : {self.groups_created} grup",
                 f"- Upload Drive : {self.upload_done} grup ({self.upload_parts} file arsip)",
                 f"- Penghematan  : {_format_size(grand_before)} -> {_format_size(grand_after)} (hemat {saved_pct:.1f}%)",
             ]
         )
+        return "\n".join(lines)
 
     def _write_log_line(self, now, force=False, text_line=None):
         if not self.log_path:
@@ -2933,10 +2989,13 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             ])
         return "\n".join(lines)
 
+    logged_file_ops = {}
+
     def _on_progress(event):
         if event.stage not in ("video", "image"):
             return
         event_dir_key = os.path.normcase(os.path.dirname(os.path.abspath(event.path)))
+        default_op = "Gambar" if event.stage == "image" else "Convert"
         if event.status == "started":
             detail = ""
             if active_sub_state is not None and event_dir_key in active_sub_state["dir_totals"]:
@@ -2944,15 +3003,25 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 detail = _format_active_detail(active_sub_state)
             with dashboard._lock:
                 dashboard.active_files[event.path] = 0.0
+                dashboard.active_operations[event.path] = event.operation or default_op
                 if detail:
                     dashboard.active_folder_detail = detail
             dashboard.refresh()
             return
         if event.status == "progress":
-            if event.percent is not None:
-                with dashboard._lock:
+            log_line = None
+            with dashboard._lock:
+                if event.percent is not None:
                     dashboard.active_files[event.path] = float(event.percent)
-                dashboard.refresh()
+                elif event.path not in dashboard.active_files:
+                    dashboard.active_files[event.path] = 0.0
+                if event.operation:
+                    dashboard.active_operations[event.path] = event.operation
+                    op_key = event.operation.split(" ", 1)[0] if event.operation.startswith("Convert ") else event.operation
+                    if logged_file_ops.get(event.path) != op_key:
+                        logged_file_ops[event.path] = op_key
+                        log_line = f"[{op_key}] {os.path.basename(event.path)}"
+            dashboard.refresh(force=bool(log_line), text_line=log_line)
             return
         if event.status not in TERMINAL_STATUSES:
             return
@@ -3024,6 +3093,11 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             detail = _format_active_detail(active_sub_state)
         with dashboard._lock:
             dashboard.active_files.pop(event.path, None)
+            prev_op = dashboard.active_operations.pop(event.path, None)
+            logged_file_ops.pop(event.path, None)
+            final_op = event.operation or prev_op or ""
+            if event.status == "completed" and final_op.lower().startswith("upscale"):
+                dashboard.upscaled += 1
             counter_name = TERMINAL_STATUS_COUNTERS.get(event.status)
             if counter_name:
                 setattr(

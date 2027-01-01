@@ -477,6 +477,13 @@ class ConvertTests(unittest.TestCase):
         self.assertFalse(self.source.exists())
         self.assertTrue(self.output.is_file())
         self.assertEqual(events[-1].status, "completed")
+        self.assertEqual(events[-1].operation, "Upscale 480x854->720x1280")
+        self.assertTrue(
+            any(
+                e.status == "progress" and e.operation == "Upscale 480x854->720x1280"
+                for e in events
+            )
+        )
 
     def test_colab_gpu_upscale_failure_marks_failed_and_preserves_source_without_fallback(self):
         self.source.write_bytes(b"a" * 5000)

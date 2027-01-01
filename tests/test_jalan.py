@@ -2425,6 +2425,122 @@ class JalanTests(unittest.TestCase):
         self.assertEqual(captured["upscale_env"], "0")
         self.assertEqual(captured["model_env"], "realesr-animevideov3")
 
+    def test_colab_live_display_shows_active_files_with_upscale_and_convert_modes(self):
+        import sys
+        import types
+
+        rendered = []
+
+        class FakeHandle:
+            def update(self, obj):
+                rendered.append(obj.data)
+
+        class FakeHTML:
+            def __init__(self, data):
+                self.data = data
+
+        def fake_display(obj, display_id=False):
+            rendered.append(obj.data)
+            return FakeHandle()
+
+        ipython_mod = types.SimpleNamespace(get_ipython=lambda: object())
+        display_mod = types.SimpleNamespace(HTML=FakeHTML, display=fake_display)
+
+        with patch.dict(
+            sys.modules,
+            {"IPython": ipython_mod, "IPython.display": display_mod},
+        ):
+            dash = jalan.ColabLiveDisplay(total_units=2)
+            dash.files_discovered = 5
+            dash.active_files["/content/colab_belum/a/clip1.mp4"] = 42.0
+            dash.active_operations["/content/colab_belum/a/clip1.mp4"] = "Upscale 480x854->720x1280"
+            dash.active_files["/content/colab_belum/a/clip2.mp4"] = 78.0
+            dash.active_operations["/content/colab_belum/a/clip2.mp4"] = "Convert"
+            dash.done = 2
+            dash.upscaled = 1
+            dash.refresh(force=True)
+
+        latest_html = rendered[-1]
+        self.assertIn("clip1.mp4", latest_html)
+        self.assertIn("Upscale 480x854-&gt;720x1280", latest_html)
+        self.assertIn("42%", latest_html)
+        self.assertIn("clip2.mp4", latest_html)
+        self.assertIn("Convert", latest_html)
+        self.assertIn("78%", latest_html)
+        self.assertIn("upscale 1", latest_html)
+
+        text_summary = dash._render_text_summary()
+        self.assertIn("[Upscale 480x854->720x1280] clip1.mp4 (42%)", text_summary)
+        self.assertIn("[Convert] clip2.mp4 (78%)", text_summary)
+
+        final_summary = dash.render_final_summary(1000, 500)
+        self.assertIn("- Upscale      : 1 video", final_summary)
+
+    def test_pipeline_logs_active_upscale_and_convert_files_to_progress_log(self):
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_dir = root / "colab_belum"
+            work_dir = root / "colab_belum_work"
+            backup_root = root / "drive_colab"
+            album = source_dir / "AlbumMix"
+            album.mkdir(parents=True)
+            work_dir.mkdir()
+            (work_dir / ".pass").write_text("log_secret\n", encoding="utf-8")
+            (album / "lowres.mp4").write_bytes(b"v" * 200)
+            (album / "hd.mp4").write_bytes(b"v" * 200)
+
+            def fake_video_converter(path, progress_callback=None, **kwargs):
+                for item in sorted(Path(path).glob("*.mp4")):
+                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
+                    if item.name == "lowres.mp4":
+                        op = "Upscale 480x854->720x1280"
+                    else:
+                        op = "Convert"
+                    progress_callback(
+                        ProgressEvent(str(item), "video", "progress", percent=50, operation=op)
+                    )
+                    item.write_bytes(b"x" * 100)
+                    progress_callback(
+                        ProgressEvent(str(item), "video", "completed", percent=100, operation=op)
+                    )
+
+            def fake_image_compressor(path, progress_callback=None):
+                pass
+
+            def fake_7z(cmd, cwd=None, **kwargs):
+                if cmd[0] != "7z":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
+                shutil.rmtree(Path(cwd, cmd[3]))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(
+                jalan.img_compress, "get_supported_image_extensions", return_value=set()
+            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
+                io.StringIO()
+            ):
+                ok = jalan.run_colab_pipeline(
+                    str(source_dir),
+                    str(work_dir),
+                    backup_root=str(backup_root),
+                    max_bytes=10_000,
+                    backup=True,
+                    cleanup_source=True,
+                    shutdown=False,
+                    quiet=True,
+                    video_converter=fake_video_converter,
+                    image_compressor=fake_image_compressor,
+                )
+
+            self.assertTrue(ok)
+            log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
+            self.assertIn("[Upscale 480x854->720x1280] lowres.mp4", log_content)
+            self.assertIn("[Convert] hd.mp4", log_content)
+            self.assertIn("- Upscale      : 1 video", log_content)
+
 
 if __name__ == "__main__":
     unittest.main()
