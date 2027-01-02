@@ -170,6 +170,9 @@ class ConversionCheckpoint:
     child_source_units: dict = field(default_factory=dict)
     parent_pending: list = field(default_factory=list)
     parent_bytes: int = 0
+    parent_deferred_upscale: list = field(default_factory=list)
+    parent_deferred_upscale_bytes: int = 0
+    parent_deferred_source_units: dict = field(default_factory=dict)
     parent_children: list = field(default_factory=list)
     parent_source_units: dict = field(default_factory=dict)
     all_source_paths: set = field(default_factory=set)
@@ -185,6 +188,8 @@ def _new_checkpoint_child_state():
         "pending": [],
         "bytes": 0,
         "pending_bytes": 0,
+        "deferred_upscale": [],
+        "deferred_upscale_bytes": 0,
         "uses_child_destination": False,
         "complete": False,
     }
@@ -2230,7 +2235,16 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             )
         )
 
-    def _flush_parent_checkpoint(checkpoint, unit_complete=False):
+    def _flush_parent_checkpoint(checkpoint, unit_complete=False, include_deferred=False):
+        if include_deferred and (
+            checkpoint.parent_deferred_upscale or checkpoint.parent_deferred_source_units
+        ):
+            checkpoint.parent_pending.extend(checkpoint.parent_deferred_upscale)
+            checkpoint.parent_bytes += checkpoint.parent_deferred_upscale_bytes
+            checkpoint.parent_deferred_upscale = []
+            checkpoint.parent_deferred_upscale_bytes = 0
+            checkpoint.parent_source_units.update(checkpoint.parent_deferred_source_units)
+            checkpoint.parent_deferred_source_units = {}
         if (
             not checkpoint.parent_pending
             and not checkpoint.parent_children
@@ -2252,7 +2266,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         checkpoint.parent_source_units = {}
 
     def _store_checkpoint_payload(checkpoint, source_path, status,
-                                  resume_skip=True, source_rel=None):
+                                  resume_skip=True, source_rel=None,
+                                  defer_grouping=False):
         if not os.path.isfile(source_path):
             return
         if os.path.basename(source_path).lower() == ".pass":
@@ -2294,6 +2309,10 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             child_state = checkpoint.children.setdefault(
                 child, _new_checkpoint_child_state()
             )
+            if defer_grouping:
+                child_state["deferred_upscale"].append(entry)
+                child_state["deferred_upscale_bytes"] += size_bytes
+                return
             if child_state["uses_child_destination"]:
                 _flush_parent_checkpoint(checkpoint)
             child_state["pending"].append(entry)
@@ -2310,6 +2329,10 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 child_state["pending"] = []
                 child_state["pending_bytes"] = 0
         else:
+            if defer_grouping:
+                checkpoint.parent_deferred_upscale.append(entry)
+                checkpoint.parent_deferred_upscale_bytes += size_bytes
+                return
             checkpoint.parent_pending.append(entry)
             checkpoint.parent_bytes += size_bytes
             if checkpoint.parent_bytes >= max_bytes:
@@ -2335,6 +2358,14 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         "preserved",
                         resume_skip=resume_skip,
                     )
+        if child_state["deferred_upscale"]:
+            child_state["pending"].extend(child_state["deferred_upscale"])
+            child_state["bytes"] += child_state["deferred_upscale_bytes"]
+            child_state["pending_bytes"] += child_state["deferred_upscale_bytes"]
+            child_state["deferred_upscale"] = []
+            child_state["deferred_upscale_bytes"] = 0
+            if child_state["pending_bytes"] >= max_bytes:
+                child_state["uses_child_destination"] = True
         child_state["complete"] = mark_complete
         if mark_complete:
             child_state["all_paths"] = sorted(
@@ -2370,8 +2401,10 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
     def _flush_checkpoint(checkpoint, unit_complete=True):
         if checkpoint.single_file:
-            if checkpoint.parent_pending:
-                _flush_parent_checkpoint(checkpoint, unit_complete=unit_complete)
+            if checkpoint.parent_pending or checkpoint.parent_deferred_upscale:
+                _flush_parent_checkpoint(
+                    checkpoint, unit_complete=unit_complete, include_deferred=True
+                )
             elif unit_complete:
                 _queue_checkpoint_batch(
                     [], checkpoint.folder_name, checkpoint,
@@ -2414,8 +2447,10 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     os.rmdir(current_root)
                 except OSError:
                     pass
-        if checkpoint.parent_pending:
-            _flush_parent_checkpoint(checkpoint, unit_complete=unit_complete)
+        if checkpoint.parent_pending or checkpoint.parent_deferred_upscale:
+            _flush_parent_checkpoint(
+                checkpoint, unit_complete=unit_complete, include_deferred=True
+            )
         elif unit_complete:
             _queue_checkpoint_batch(
                 [], checkpoint.folder_name, checkpoint,
@@ -3175,6 +3210,14 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         if event.status not in TERMINAL_STATUSES:
             return
 
+        with dashboard._lock:
+            prev_op = dashboard.active_operations.get(event.path)
+        final_op_preview = event.operation or prev_op or ""
+        is_upscale_completed = (
+            event.status == "completed"
+            and final_op_preview.lower().startswith("upscale")
+        )
+
         checkpoint = active_checkpoint[0]
         if backup and checkpoint is not None:
             try:
@@ -3203,6 +3246,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 first_dir = relative_source.split("/", 1)[0]
                 child = first_dir if "/" in relative_source else None
                 defer_folder_image = event.stage == "image" and not checkpoint.single_file
+                defer_upscale_grouping = is_upscale_completed and not checkpoint.single_file
                 with checkpoint.lock:
                     if checkpoint.single_file:
                         checkpoint.terminal_paths.add(relative_source)
@@ -3215,6 +3259,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             event.status,
                             resume_skip=True,
                             source_rel=relative_source,
+                            defer_grouping=defer_upscale_grouping,
                         )
                     if child:
                         checkpoint.child_done[child] = (
@@ -3309,7 +3354,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         for parent_name in list(parent_checkpoints):
             cp = parent_checkpoints.pop(parent_name)
             with cp.lock:
-                _flush_parent_checkpoint(cp, unit_complete=False)
+                _flush_parent_checkpoint(cp, unit_complete=False, include_deferred=True)
             _remove_empty_parent_work_dir(parent_name)
 
     try:
@@ -3478,7 +3523,9 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         )
                         if parent_unit_counts[parent_folder] <= 0:
                             with checkpoint.lock:
-                                _flush_parent_checkpoint(checkpoint, unit_complete=False)
+                                _flush_parent_checkpoint(
+                                    checkpoint, unit_complete=False, include_deferred=True
+                                )
                             parent_checkpoints.pop(parent_folder, None)
                             _remove_empty_parent_work_dir(parent_folder)
                     else:
@@ -3613,16 +3660,32 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         )
                         if parent_folder:
                             if file_ok:
-                                single_checkpoint.parent_source_units[relative_source] = source_unit
+                                is_deferred = any(
+                                    entry["source_path"] == relative_source
+                                    for entry in single_checkpoint.parent_deferred_upscale
+                                )
+                                if is_deferred:
+                                    single_checkpoint.parent_deferred_source_units[
+                                        relative_source
+                                    ] = source_unit
+                                else:
+                                    single_checkpoint.parent_source_units[
+                                        relative_source
+                                    ] = source_unit
                             parent_unit_counts[parent_folder] = (
                                 parent_unit_counts.get(parent_folder, 1) - 1
                             )
+                            is_last_parent_unit = parent_unit_counts[parent_folder] <= 0
                             if (
                                 single_checkpoint.parent_bytes >= max_bytes
-                                or parent_unit_counts[parent_folder] <= 0
+                                or is_last_parent_unit
                             ):
-                                _flush_parent_checkpoint(single_checkpoint, unit_complete=False)
-                                if parent_unit_counts[parent_folder] <= 0:
+                                _flush_parent_checkpoint(
+                                    single_checkpoint,
+                                    unit_complete=False,
+                                    include_deferred=is_last_parent_unit,
+                                )
+                                if is_last_parent_unit:
                                     parent_checkpoints.pop(parent_folder, None)
                                     _remove_empty_parent_work_dir(parent_folder)
                         else:
