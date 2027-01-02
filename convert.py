@@ -9,7 +9,8 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Callable, Optional
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +33,8 @@ IS_WINDOWS = os.name == "nt"
 # Default bawaan (c7i-flex.large, 2 vCPU): 1 thread, 80% dari satu core (~40% total)
 DEFAULT_THREADS = 1
 DEFAULT_CPU_QUOTA = 80
+MAX_CONCURRENT_UPSCALE_JOBS = 1
+_STREAM_INFO_UNSET = object()
 
 
 def _with_sudo(cmd):
@@ -627,7 +630,8 @@ def find_video_files(source_folder):
 
 def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
                       progress_callback: Optional[ProgressCallback] = None,
-                      gpu=None, upscale=None, upscale_model=None):
+                      gpu=None, upscale=None, upscale_model=None,
+                      stream_info=_STREAM_INFO_UNSET):
     gpu_info = detect_gpu() if gpu is None else (gpu or None)
     use_gpu = bool(gpu_info)
     if use_gpu or _is_colab():
@@ -664,19 +668,21 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
         if progress_callback is not None or source_size > 1024:
             duration = get_video_duration(ts_file, low_priority=low_priority)
 
-        stream_info = None
-        if source_size > 1024 or use_gpu or progress_callback is not None:
-            stream_info = probe_video_stream(ts_file, low_priority=low_priority)
+        if stream_info is _STREAM_INFO_UNSET:
+            stream_info = None
+            if source_size > 1024 or use_gpu or progress_callback is not None:
+                stream_info = probe_video_stream(ts_file, low_priority=low_priority)
         src_width = stream_info["width"] if stream_info else None
         src_height = stream_info["height"] if stream_info else None
         src_fps = stream_info["fps"] if stream_info else None
 
-        do_upscale = (
-            should_use_realesrgan(gpu_info, upscale=upscale)
-            and video_upscale.needs_upscale(src_width, src_height)
+        upscale_mode = (
+            video_upscale.classify_upscale_mode(src_width, src_height)
+            if should_use_realesrgan(gpu_info, upscale=upscale)
+            else None
         )
 
-        if do_upscale:
+        if upscale_mode == "realesrgan":
             resolved_model = (
                 upscale_model
                 or os.environ.get("HASILCONVERT_UPSCALE_MODEL", "").strip()
@@ -752,6 +758,123 @@ def convert_ts_to_mp4(ts_file, suffix="recode", threads=None, cpu_quota=None,
             print(f"Verifikasi gagal untuk {mp4_file}: {reason}")
             emit_progress(
                 progress_callback, ts_file, "video", "failed", percent=100, operation=upscale_op
+            )
+            return False
+
+        if upscale_mode == "fast":
+            target_w, target_h = video_upscale.compute_target_dimensions(src_width, src_height)
+            fast_upscale_op = f"Upscale Fast {src_width}x{src_height}->{target_w}x{target_h}"
+            print(
+                f"Upscale Fast (Lanczos+CAS): "
+                f"{src_width}x{src_height} -> {target_w}x{target_h}"
+            )
+            emit_progress(
+                progress_callback,
+                ts_file,
+                "video",
+                "progress",
+                percent=0.0,
+                operation=fast_upscale_op,
+            )
+
+            def report_fast_upscale_seconds(seconds):
+                percent = (
+                    min(99.0, max(0.0, seconds / duration * 100))
+                    if duration
+                    else None
+                )
+                emit_progress(
+                    progress_callback,
+                    ts_file,
+                    "video",
+                    "progress",
+                    percent=percent,
+                    operation=fast_upscale_op,
+                )
+
+            def _build_fast_upscale_command(use_nvdec_decode=True, use_enhance=True):
+                scale_part = (
+                    f"scale={target_w}:{target_h}:flags=lanczos+accurate_rnd+full_chroma_int"
+                )
+                if use_enhance:
+                    vf = (
+                        f"{video_upscale.FAST_UPSCALE_DENOISE_FILTER},"
+                        f"{scale_part},"
+                        f"cas={video_upscale.FAST_UPSCALE_CAS_STRENGTH}"
+                    )
+                else:
+                    vf = scale_part
+                input_args = ["-hwaccel", "cuda"] if (use_nvenc and use_nvdec_decode) else []
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-y", "-nostdin", "-fflags", "+genpts",
+                    *input_args,
+                    "-i", ts_file,
+                    "-vf", vf,
+                    *_nvenc_hevc_opts(gpu_info["encoder"]),
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "96k",
+                ]
+                if progress_callback is not None:
+                    cmd.extend(["-progress", "pipe:1", "-stats_period", "0.25", "-nostats"])
+                cmd.append(mp4_file)
+                return cmd
+
+            attempts = [(True, True), (False, True), (False, False)] if use_nvenc else [(False, True), (False, False)]
+            rc = 1
+            for use_nvdec_decode, use_enhance in attempts:
+                fast_cmd = _build_fast_upscale_command(
+                    use_nvdec_decode=use_nvdec_decode,
+                    use_enhance=use_enhance,
+                )
+                rc = run_limited(
+                    fast_cmd,
+                    cpu_quota=cpu_quota,
+                    threads=threads,
+                    progress_callback=report_fast_upscale_seconds if progress_callback is not None else None,
+                    low_priority=low_priority,
+                )
+                if rc == 0:
+                    break
+
+            if rc != 0:
+                if os.path.exists(mp4_file):
+                    try:
+                        os.remove(mp4_file)
+                    except OSError:
+                        pass
+                print(f"Gagal upscale cepat {ts_file} (ffmpeg code {rc}).")
+                emit_progress(
+                    progress_callback, ts_file, "video", "failed", percent=100, operation=fast_upscale_op
+                )
+                return False
+
+            valid, reason = verify_mp4_file(
+                mp4_file,
+                threads,
+                progress_mode=progress_callback is not None,
+                low_priority=low_priority,
+                use_nvdec=use_nvenc,
+            )
+            if valid:
+                os.remove(ts_file)
+                print(f"File {ts_file} dihapus karena sudah berhasil di-upscale cepat.")
+                emit_progress(
+                    progress_callback,
+                    ts_file,
+                    "video",
+                    "completed",
+                    percent=100,
+                    operation=fast_upscale_op,
+                )
+                return True
+            if os.path.exists(mp4_file):
+                try:
+                    os.remove(mp4_file)
+                except OSError:
+                    pass
+            print(f"Verifikasi gagal untuk {mp4_file}: {reason}")
+            emit_progress(
+                progress_callback, ts_file, "video", "failed", percent=100, operation=fast_upscale_op
             )
             return False
 
@@ -925,6 +1048,71 @@ def _format_size(num_bytes):
     return f"{int(num_bytes)} B"
 
 
+def _partition_pending_videos(pending, low_priority=False, probe_workers=1):
+    def _probe_one(video_path):
+        return video_path, probe_video_stream(video_path, low_priority=low_priority)
+
+    if probe_workers > 1 and len(pending) > 1:
+        with ThreadPoolExecutor(max_workers=min(probe_workers, len(pending))) as executor:
+            probed = list(executor.map(_probe_one, pending))
+    else:
+        probed = [_probe_one(video_path) for video_path in pending]
+
+    upscale_queue = deque()
+    convert_queue = deque()
+    for video_path, info in probed:
+        if (
+            info
+            and video_upscale.classify_upscale_mode(info.get("width"), info.get("height"))
+            == "realesrgan"
+        ):
+            upscale_queue.append((video_path, info))
+        else:
+            convert_queue.append((video_path, info))
+    return upscale_queue, convert_queue
+
+
+def _run_parallel_with_upscale_limit(
+    upscale_queue,
+    convert_queue,
+    run_one,
+    workers,
+    max_upscale_workers=MAX_CONCURRENT_UPSCALE_JOBS,
+):
+    max_upscale = max(1, int(max_upscale_workers))
+    pool_size = min(workers, len(convert_queue) + min(max_upscale, len(upscale_queue)))
+    if pool_size <= 0:
+        return
+
+    in_flight = {}
+    active_upscale = 0
+
+    def _submit_available(executor):
+        nonlocal active_upscale
+        while len(in_flight) < pool_size:
+            if active_upscale < max_upscale and upscale_queue:
+                video_path, info = upscale_queue.popleft()
+                future = executor.submit(run_one, video_path, info)
+                in_flight[future] = True
+                active_upscale += 1
+            elif convert_queue:
+                video_path, info = convert_queue.popleft()
+                future = executor.submit(run_one, video_path, info)
+                in_flight[future] = False
+            else:
+                break
+
+    with ThreadPoolExecutor(max_workers=pool_size) as executor:
+        _submit_available(executor)
+        while in_flight:
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in done:
+                if in_flight.pop(future):
+                    active_upscale -= 1
+                future.result()
+            _submit_available(executor)
+
+
 def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                          pause=0, cpu_quota=None,
                          progress_callback: Optional[ProgressCallback] = None,
@@ -967,7 +1155,7 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
         }
 
         if workers > 1 and len(pending) > 1:
-            def _run_one(video_path):
+            def _run_one(video_path, stream_info=_STREAM_INFO_UNSET):
                 print(os.path.basename(video_path))
                 return convert_ts_to_mp4(
                     video_path,
@@ -978,10 +1166,25 @@ def convert_all_ts_files(source_folder, suffix="recode", threads=None,
                     gpu=gpu_info or False,
                     upscale=upscale,
                     upscale_model=upscale_model,
+                    stream_info=stream_info,
                 )
 
-            with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as executor:
-                list(executor.map(_run_one, pending))
+            if should_use_realesrgan(gpu_info, upscale=upscale):
+                upscale_queue, convert_queue = _partition_pending_videos(
+                    pending,
+                    low_priority=False,
+                    probe_workers=workers,
+                )
+                _run_parallel_with_upscale_limit(
+                    upscale_queue,
+                    convert_queue,
+                    _run_one,
+                    workers=workers,
+                    max_upscale_workers=MAX_CONCURRENT_UPSCALE_JOBS,
+                )
+            else:
+                with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as executor:
+                    list(executor.map(_run_one, pending))
         else:
             for video_path in pending:
                 print(os.path.basename(video_path))

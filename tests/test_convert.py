@@ -1,6 +1,8 @@
 import os
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -553,6 +555,303 @@ class ConvertTests(unittest.TestCase):
         self.assertTrue(ok)
         upscale_mock.assert_not_called()
         self.assertEqual(run_limited_mock.call_count, 1)
+
+    def test_parallel_gpu_limits_in_progress_upscale_to_one_and_runs_convert_in_remaining_slots(self):
+        # Hapus tiny.mp4 bawaan setUp agar daftar file hanya berisi skenario uji ini
+        self.source.unlink()
+        upscale_names = [f"a_up{i}.mp4" for i in range(1, 5)]
+        convert_names = [f"z_conv{i}.mp4" for i in range(1, 5)]
+        for name in upscale_names + convert_names:
+            (self.folder / name).write_bytes(b"v" * 2000)
+
+        probe_counts = {}
+        state_lock = threading.Lock()
+        active_upscale_started = set()
+        active_convert_started = set()
+        max_active_upscale = [0]
+        max_active_convert_with_upscale = [0]
+        max_active_total = [0]
+
+        first_upscale_entered = threading.Event()
+        three_converts_active = threading.Event()
+        in_flight_converts = [0]
+
+        def fake_probe(video_file, low_priority=True):
+            name = os.path.basename(video_file)
+            with state_lock:
+                probe_counts[name] = probe_counts.get(name, 0) + 1
+            if name.startswith("a_up"):
+                return {"width": 480, "height": 854, "fps": 30.0}
+            return {"width": 1080, "height": 1920, "fps": 30.0}
+
+        def on_progress(event):
+            name = os.path.basename(event.path)
+            is_up = name.startswith("a_up")
+            with state_lock:
+                if event.status == "started":
+                    if is_up:
+                        active_upscale_started.add(name)
+                    else:
+                        active_convert_started.add(name)
+                    max_active_upscale[0] = max(max_active_upscale[0], len(active_upscale_started))
+                    max_active_total[0] = max(
+                        max_active_total[0],
+                        len(active_upscale_started) + len(active_convert_started),
+                    )
+                    if active_upscale_started:
+                        max_active_convert_with_upscale[0] = max(
+                            max_active_convert_with_upscale[0],
+                            len(active_convert_started),
+                        )
+                elif event.status in ("completed", "skipped", "failed"):
+                    active_upscale_started.discard(name)
+                    active_convert_started.discard(name)
+
+        def fake_upscale(input_path, output_path, width, height, **kwargs):
+            if os.path.basename(input_path) == "a_up1.mp4":
+                first_upscale_entered.set()
+                three_converts_active.wait(timeout=3.0)
+            else:
+                time.sleep(0.01)
+            Path(output_path).write_bytes(b"u" * 1000)
+            return True, ""
+
+        def fake_encode(command, **kwargs):
+            first_upscale_entered.wait(timeout=3.0)
+            with state_lock:
+                in_flight_converts[0] += 1
+                if in_flight_converts[0] >= 3:
+                    three_converts_active.set()
+            three_converts_active.wait(timeout=3.0)
+            with state_lock:
+                in_flight_converts[0] -= 1
+            Path(command[-1]).write_bytes(b"c" * 500)
+            return 0
+
+        def fake_verify(mp4_file, *args, **kwargs):
+            return True, ""
+
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.dict(os.environ, {"COLAB_GPU": "1"}), patch.object(
+            convert, "detect_gpu", return_value=gpu_info
+        ), patch.object(
+            convert, "_has_scale_cuda", return_value=False
+        ), patch.object(
+            convert, "get_video_duration", return_value=5.0
+        ), patch.object(
+            convert, "probe_video_stream", side_effect=fake_probe
+        ), patch.object(
+            convert.video_upscale, "upscale_video_to_hevc", side_effect=fake_upscale
+        ), patch.object(
+            convert, "run_limited", side_effect=fake_encode
+        ), patch.object(
+            convert, "verify_mp4_file", side_effect=fake_verify
+        ):
+            convert.convert_all_ts_files(
+                str(self.folder), workers=4, progress_callback=on_progress
+            )
+
+        self.assertTrue(three_converts_active.is_set())
+        self.assertEqual(max_active_upscale[0], 1)
+        self.assertEqual(max_active_convert_with_upscale[0], 3)
+        self.assertEqual(max_active_total[0], 4)
+        for name in upscale_names + convert_names:
+            self.assertEqual(probe_counts.get(name), 1)
+            self.assertFalse((self.folder / name).exists())
+            stem = Path(name).stem
+            self.assertTrue((self.folder / f"{stem}_recode.mp4").is_file())
+
+    def test_parallel_gpu_all_upscale_videos_keeps_only_one_in_progress_at_a_time(self):
+        self.source.unlink()
+        upscale_names = [f"u{i}.mp4" for i in range(1, 5)]
+        for name in upscale_names:
+            (self.folder / name).write_bytes(b"v" * 2000)
+
+        state_lock = threading.Lock()
+        active_started = set()
+        max_active_started = [0]
+
+        def on_progress(event):
+            with state_lock:
+                if event.status == "started":
+                    active_started.add(event.path)
+                    max_active_started[0] = max(max_active_started[0], len(active_started))
+                elif event.status in ("completed", "skipped", "failed"):
+                    active_started.discard(event.path)
+
+        def fake_upscale(input_path, output_path, width, height, **kwargs):
+            time.sleep(0.02)
+            Path(output_path).write_bytes(b"u" * 1000)
+            return True, ""
+
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.dict(os.environ, {"COLAB_GPU": "1"}), patch.object(
+            convert, "detect_gpu", return_value=gpu_info
+        ), patch.object(
+            convert, "get_video_duration", return_value=5.0
+        ), patch.object(
+            convert,
+            "probe_video_stream",
+            return_value={"width": 480, "height": 854, "fps": 30.0},
+        ), patch.object(
+            convert.video_upscale, "upscale_video_to_hevc", side_effect=fake_upscale
+        ), patch.object(
+            convert, "verify_mp4_file", return_value=(True, "")
+        ):
+            convert.convert_all_ts_files(
+                str(self.folder), workers=4, progress_callback=on_progress
+            )
+
+        self.assertEqual(max_active_started[0], 1)
+        for name in upscale_names:
+            self.assertFalse((self.folder / name).exists())
+            self.assertTrue((self.folder / f"{Path(name).stem}_recode.mp4").is_file())
+
+    def test_parallel_gpu_fills_all_workers_with_convert_jobs_after_upscale_finishes(self):
+        self.source.unlink()
+        (self.folder / "up1.mp4").write_bytes(b"v" * 2000)
+        convert_names = [f"conv{i}.mp4" for i in range(1, 6)]
+        for name in convert_names:
+            (self.folder / name).write_bytes(b"v" * 2000)
+
+        state_lock = threading.Lock()
+        active_converts = [0]
+        max_active_converts = [0]
+        four_converts_active = threading.Event()
+        upscale_done = threading.Event()
+
+        def fake_probe(video_file, low_priority=True):
+            if os.path.basename(video_file) == "up1.mp4":
+                return {"width": 480, "height": 854, "fps": 30.0}
+            return {"width": 1080, "height": 1920, "fps": 30.0}
+
+        def fake_upscale(input_path, output_path, width, height, **kwargs):
+            Path(output_path).write_bytes(b"u" * 1000)
+            upscale_done.set()
+            return True, ""
+
+        def fake_encode(command, **kwargs):
+            upscale_done.wait(timeout=3.0)
+            with state_lock:
+                active_converts[0] += 1
+                max_active_converts[0] = max(max_active_converts[0], active_converts[0])
+                if active_converts[0] >= 4:
+                    four_converts_active.set()
+            four_converts_active.wait(timeout=3.0)
+            with state_lock:
+                active_converts[0] -= 1
+            Path(command[-1]).write_bytes(b"c" * 500)
+            return 0
+
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.dict(os.environ, {"COLAB_GPU": "1"}), patch.object(
+            convert, "detect_gpu", return_value=gpu_info
+        ), patch.object(
+            convert, "_has_scale_cuda", return_value=False
+        ), patch.object(
+            convert, "get_video_duration", return_value=5.0
+        ), patch.object(
+            convert, "probe_video_stream", side_effect=fake_probe
+        ), patch.object(
+            convert.video_upscale, "upscale_video_to_hevc", side_effect=fake_upscale
+        ), patch.object(
+            convert, "run_limited", side_effect=fake_encode
+        ), patch.object(
+            convert, "verify_mp4_file", return_value=(True, "")
+        ):
+            convert.convert_all_ts_files(str(self.folder), workers=4)
+
+        self.assertTrue(four_converts_active.is_set())
+        self.assertEqual(max_active_converts[0], 4)
+
+    def test_colab_gpu_fast_upscales_540p_to_719p_with_lanczos_cas_and_bypasses_30_percent_limit(self):
+        self.source.write_bytes(b"a" * 5000)
+        recorded_cmds = []
+
+        def fake_encode(command, **kwargs):
+            recorded_cmds.append(command)
+            # Output sengaja lebih besar dari sumber untuk memastikan cek 30% dilewati
+            Path(command[-1]).write_bytes(b"f" * 9000)
+            return 0
+
+        events = []
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.dict(os.environ, {"COLAB_GPU": "1"}), patch.object(
+            convert, "detect_gpu", return_value=gpu_info
+        ), patch.object(
+            convert, "get_video_duration", return_value=15.0
+        ), patch.object(
+            convert,
+            "probe_video_stream",
+            return_value={"width": 608, "height": 1080, "fps": 30.0},
+        ), patch.object(
+            convert.video_upscale, "upscale_video_to_hevc"
+        ) as realesrgan_mock, patch.object(
+            convert, "run_limited", side_effect=fake_encode
+        ), patch.object(
+            convert, "verify_mp4_file", return_value=(True, "")
+        ):
+            ok = convert.convert_ts_to_mp4(
+                str(self.source), cpu_quota=None, progress_callback=events.append
+            )
+
+        self.assertTrue(ok)
+        realesrgan_mock.assert_not_called()
+        self.assertEqual(len(recorded_cmds), 1)
+        self.assertIn(
+            "hqdn3d=1.5:1.5:4:4,scale=720:1278:flags=lanczos+accurate_rnd+full_chroma_int,cas=0.45",
+            recorded_cmds[0],
+        )
+        self.assertIn("hevc_nvenc", recorded_cmds[0])
+        self.assertFalse(self.source.exists())
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(events[-1].status, "completed")
+        self.assertEqual(events[-1].operation, "Upscale Fast 608x1080->720x1278")
+
+    def test_parallel_gpu_runs_fast_upscale_540p_videos_in_parallel_across_all_workers(self):
+        self.source.unlink()
+        names = [f"mid{i}.mp4" for i in range(1, 5)]
+        for name in names:
+            (self.folder / name).write_bytes(b"v" * 2000)
+
+        state_lock = threading.Lock()
+        active_fast = [0]
+        max_active_fast = [0]
+        four_active = threading.Event()
+
+        def fake_encode(command, **kwargs):
+            with state_lock:
+                active_fast[0] += 1
+                max_active_fast[0] = max(max_active_fast[0], active_fast[0])
+                if active_fast[0] >= 4:
+                    four_active.set()
+            four_active.wait(timeout=3.0)
+            with state_lock:
+                active_fast[0] -= 1
+            Path(command[-1]).write_bytes(b"f" * 3000)
+            return 0
+
+        gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
+        with patch.dict(os.environ, {"COLAB_GPU": "1"}), patch.object(
+            convert, "detect_gpu", return_value=gpu_info
+        ), patch.object(
+            convert, "get_video_duration", return_value=5.0
+        ), patch.object(
+            convert,
+            "probe_video_stream",
+            return_value={"width": 608, "height": 1080, "fps": 30.0},
+        ), patch.object(
+            convert.video_upscale, "upscale_video_to_hevc"
+        ) as realesrgan_mock, patch.object(
+            convert, "run_limited", side_effect=fake_encode
+        ), patch.object(
+            convert, "verify_mp4_file", return_value=(True, "")
+        ):
+            convert.convert_all_ts_files(str(self.folder), workers=4)
+
+        realesrgan_mock.assert_not_called()
+        self.assertTrue(four_active.is_set())
+        self.assertEqual(max_active_fast[0], 4)
 
 
 if __name__ == "__main__":

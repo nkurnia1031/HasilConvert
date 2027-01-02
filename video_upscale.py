@@ -1,5 +1,6 @@
 import math
 import os
+import queue
 import subprocess
 import tempfile
 import threading
@@ -10,6 +11,11 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_UPSCALE_MODEL = "realesr-general-x4v3"
 TARGET_SHORT_SIDE = 720
+REALESRGAN_MAX_SHORT_SIDE = 570  # Beda >= 150p dari 720p pakai Real-ESRGAN general
+FAST_UPSCALE_CAS_STRENGTH = 0.45
+FAST_UPSCALE_DENOISE_FILTER = "hqdn3d=1.5:1.5:4:4"
+DEFAULT_MAX_BATCH_SIZE = 16
+DEFAULT_FALLBACK_BATCH_SIZE = 8
 
 MODEL_SPECS = {
     "realesr-general-x4v3": {
@@ -60,6 +66,64 @@ def needs_upscale(width, height, target_short_side=TARGET_SHORT_SIDE):
     if not width or not height or width <= 0 or height <= 0:
         return False
     return min(width, height) < target_short_side
+
+
+def get_ai_max_short_side(default=REALESRGAN_MAX_SHORT_SIDE):
+    raw = os.environ.get("HASILCONVERT_UPSCALE_AI_MAX_SHORT_SIDE", "").strip()
+    if not raw:
+        return int(default)
+    try:
+        value = int(raw)
+    except ValueError:
+        return int(default)
+    return max(0, min(TARGET_SHORT_SIDE, value))
+
+
+def classify_upscale_mode(
+    width,
+    height,
+    target_short_side=TARGET_SHORT_SIDE,
+    ai_max_short_side=None,
+):
+    if not needs_upscale(width, height, target_short_side=target_short_side):
+        return None
+    threshold = get_ai_max_short_side() if ai_max_short_side is None else int(ai_max_short_side)
+    short_side = min(width, height)
+    if short_side <= threshold:
+        return "realesrgan"
+    return "fast"
+
+
+def choose_batch_size(
+    width,
+    height,
+    requested_batch_size=None,
+    scale=4,
+    free_vram_bytes=None,
+):
+    if requested_batch_size is not None:
+        return max(1, int(requested_batch_size))
+
+    free_bytes = free_vram_bytes
+    if free_bytes is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                free_bytes, _ = torch.cuda.mem_get_info()
+        except Exception:
+            free_bytes = None
+
+    if not free_bytes or free_bytes <= 0:
+        return DEFAULT_FALLBACK_BATCH_SIZE
+
+    pixels = max(1, int(width) * int(height))
+    scale_int = max(1, int(scale or 4))
+    # Estimasi konservatif VRAM per frame FP16 (aktivasi conv + output 4x + workspace cuDNN)
+    bytes_per_frame = pixels * (64 * 6 + scale_int * scale_int * 3 * 4) * 2
+    budget_bytes = int(free_bytes * 0.45)
+    estimated = max(1, budget_bytes // max(1, bytes_per_frame))
+    return max(1, min(DEFAULT_MAX_BATCH_SIZE, int(estimated)))
 
 
 def compute_target_dimensions(width, height, target_short_side=TARGET_SHORT_SIDE):
@@ -251,10 +315,10 @@ def _load_state_dict(weights_path):
 
 
 class RealESRGANFrameUpscaler:
-    """Pure-PyTorch CUDA Real-ESRGAN frame batch upscaler with GPU downscale and OOM tiling."""
+    """Pure-PyTorch CUDA Real-ESRGAN frame batch upscaler with Tensor Core NHWC, GPU YUV420p, and OOM tiling."""
 
     def __init__(self, model_name=DEFAULT_UPSCALE_MODEL, cache_dir=None,
-                 tile_size=0, tile_pad=16):
+                 tile_size=0, tile_pad=16, output_pix_fmt="yuv420p"):
         import torch
 
         if not torch.cuda.is_available():
@@ -269,6 +333,14 @@ class RealESRGANFrameUpscaler:
         self.tile_pad = tile_pad
         self.device = torch.device("cuda")
         self.half = True
+        self.output_pix_fmt = output_pix_fmt if output_pix_fmt in ("yuv420p", "rgb24") else "yuv420p"
+        self.channels_last = True
+
+        torch.backends.cudnn.benchmark = True
+        if hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = True
+        if hasattr(torch.backends.cudnn, "allow_tf32"):
+            torch.backends.cudnn.allow_tf32 = True
 
         weights_path = ensure_model_weights(model_name, cache_dir=cache_dir)
         model = _build_realesrgan_model(self.spec)
@@ -278,9 +350,20 @@ class RealESRGANFrameUpscaler:
         model = model.to(self.device)
         if self.half:
             model = model.half()
+        try:
+            model = model.to(memory_format=torch.channels_last)
+        except Exception:
+            self.channels_last = False
+
+        compile_flag = os.environ.get("HASILCONVERT_UPSCALE_COMPILE", "").strip().lower()
+        if compile_flag in ("1", "true", "yes", "on") and hasattr(torch, "compile"):
+            try:
+                model = torch.compile(model, dynamic=True)
+            except Exception:
+                pass
         self.model = model
 
-    def _run_model(self, tensor):
+    def _run_model(self, tensor, allow_tile_fallback=True):
         import torch
         from torch.nn import functional as F
 
@@ -292,6 +375,8 @@ class RealESRGANFrameUpscaler:
             mod_pad_w = (2 - w % 2) % 2
             if mod_pad_h or mod_pad_w:
                 tensor = F.pad(tensor, (0, mod_pad_w, 0, mod_pad_h), mode="reflect")
+                if self.channels_last:
+                    tensor = tensor.contiguous(memory_format=torch.channels_last)
 
         if self.tile_size and self.tile_size > 0:
             output = self._run_tiled(tensor, self.tile_size)
@@ -302,8 +387,10 @@ class RealESRGANFrameUpscaler:
                 if "out of memory" not in str(error).lower():
                     raise
                 torch.cuda.empty_cache()
-                self.tile_size = 512
-                output = self._run_tiled(tensor, self.tile_size)
+                if not allow_tile_fallback:
+                    raise
+                # Hanya fallback tiling untuk frame ini tanpa mengunci permanen video lebih kecil
+                output = self._run_tiled(tensor, 512)
 
         if mod_pad_h:
             output = output[:, :, :-mod_pad_h * self.scale, :]
@@ -333,6 +420,8 @@ class RealESRGANFrameUpscaler:
                 y1_pad = min(y1 + self.tile_pad, height)
 
                 tile_in = tensor[:, :, y0_pad:y1_pad, x0_pad:x1_pad]
+                if self.channels_last:
+                    tile_in = tile_in.contiguous(memory_format=torch.channels_last)
                 tile_out = self.model(tile_in)
 
                 ox0 = x0 * self.scale
@@ -350,37 +439,77 @@ class RealESRGANFrameUpscaler:
             torch.cuda.empty_cache()
         return output
 
+    @staticmethod
+    def _rgb_tensor_to_yuv420p_bytes(out, num_frames):
+        """Convert clamped (N, 3, H, W) RGB [0..1] tensor to contiguous BT.601 YUV420p bytes."""
+        import torch
+        from torch.nn import functional as F
+
+        r = out[:, 0]
+        g = out[:, 1]
+        b = out[:, 2]
+        y = (65.481 * r + 128.553 * g + 24.966 * b + 16.0).round_().clamp_(16.0, 235.0).to(torch.uint8)
+
+        chroma = F.avg_pool2d(out, kernel_size=2, stride=2)
+        rc = chroma[:, 0]
+        gc = chroma[:, 1]
+        bc = chroma[:, 2]
+        u = (-37.797 * rc - 74.203 * gc + 112.0 * bc + 128.0).round_().clamp_(16.0, 240.0).to(torch.uint8)
+        v = (112.0 * rc - 93.786 * gc - 18.214 * bc + 128.0).round_().clamp_(16.0, 240.0).to(torch.uint8)
+
+        yuv = torch.cat(
+            (
+                y.reshape(num_frames, -1),
+                u.reshape(num_frames, -1),
+                v.reshape(num_frames, -1),
+            ),
+            dim=1,
+        ).contiguous()
+        return yuv.cpu().numpy().tobytes()
+
     def upscale_batch(self, raw_batch, src_w, src_h, target_w, target_h, num_frames):
         import numpy as np
         import torch
         from torch.nn import functional as F
 
         frames = np.frombuffer(raw_batch, dtype=np.uint8).reshape(num_frames, src_h, src_w, 3)
-        tensor = torch.from_numpy(frames.copy()).to(self.device, non_blocking=True)
-        tensor = tensor.permute(0, 3, 1, 2).contiguous()
+        cpu_tensor = torch.from_numpy(frames.copy())
+        if self.device.type == "cuda":
+            try:
+                cpu_tensor = cpu_tensor.pin_memory()
+            except Exception:
+                pass
+        tensor = cpu_tensor.to(self.device, non_blocking=True)
+        # (N, H, W, 3) -> permute(0, 3, 1, 2) sudah berformat NHWC (channels_last) tanpa salin ulang
+        tensor = tensor.permute(0, 3, 1, 2)
+        if self.channels_last:
+            tensor = tensor.contiguous(memory_format=torch.channels_last)
+        else:
+            tensor = tensor.contiguous()
         tensor = tensor.half().div_(255.0) if self.half else tensor.float().div_(255.0)
 
         with torch.inference_mode():
-            out = self._run_model(tensor)
+            out = self._run_model(tensor, allow_tile_fallback=(num_frames == 1))
             if out.shape[2] != target_h or out.shape[3] != target_w:
                 try:
                     out = F.interpolate(
-                        out.float(),
+                        out,
                         size=(target_h, target_w),
-                        mode="bicubic",
+                        mode="bilinear",
                         align_corners=False,
                         antialias=True,
                     )
-                except TypeError:
+                except (RuntimeError, TypeError):
                     out = F.interpolate(
                         out.float(),
                         size=(target_h, target_w),
-                        mode="bicubic",
+                        mode="bilinear",
                         align_corners=False,
                     )
-            else:
-                out = out.float()
-            out = out.clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
+            out = out.clamp_(0.0, 1.0)
+            if self.output_pix_fmt == "yuv420p" and target_h % 2 == 0 and target_w % 2 == 0:
+                return self._rgb_tensor_to_yuv420p_bytes(out, num_frames)
+            out = out.mul_(255.0).round_().to(torch.uint8)
             out = out.permute(0, 2, 3, 1).contiguous().cpu().numpy()
         return out.tobytes()
 
@@ -407,6 +536,16 @@ def _read_exact(stream, size):
     return b"".join(chunks)
 
 
+def _queue_put_cancellable(q, item, stop_event):
+    while not stop_event.is_set():
+        try:
+            q.put(item, timeout=0.1)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
 def upscale_video_to_hevc(
     input_path,
     output_path,
@@ -419,10 +558,10 @@ def upscale_video_to_hevc(
     progress_callback: Optional[Callable[[float], None]] = None,
     frame_upscaler=None,
     gpu_lock=None,
-    batch_size=4,
+    batch_size=None,
     target_short_side=TARGET_SHORT_SIDE,
 ):
-    """Upscale video frames via Real-ESRGAN and stream directly into an HEVC ffmpeg encoder."""
+    """Upscale video frames via Real-ESRGAN and stream asynchronously into an HEVC ffmpeg encoder."""
     target_w, target_h = compute_target_dimensions(width, height, target_short_side)
     effective_fps = float(fps) if (fps and fps > 0 and math.isfinite(fps)) else 30.0
     fps_str = f"{effective_fps:.6f}".rstrip("0").rstrip(".") or "30"
@@ -442,19 +581,6 @@ def upscale_video_to_hevc(
         "-r", fps_str,
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
-    encode_cmd = [
-        "ffmpeg", "-hide_banner", "-y", "-nostdin", "-v", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{target_w}x{target_h}",
-        "-r", fps_str,
-        "-i", "-",
-        "-i", input_path,
-        "-map", "0:v:0", "-map", "1:a?",
-        *hevc_args,
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "96k",
-        output_path,
-    ]
 
     frame_bytes = int(width) * int(height) * 3
     expected_frames = max(1, int(round(duration * effective_fps))) if (duration and duration > 0) else None
@@ -467,8 +593,37 @@ def upscale_video_to_hevc(
         enc_stderr = []
         dec_err_thread = None
         enc_err_thread = None
+        reader_thread = None
+        writer_thread = None
+        stop_event = threading.Event()
+        stage_errors = []
         try:
             upscaler = frame_upscaler or get_cached_upscaler(model_name=model_name)
+            output_pix_fmt = getattr(upscaler, "output_pix_fmt", "rgb24")
+            if output_pix_fmt == "yuv420p" and (target_h % 2 != 0 or target_w % 2 != 0):
+                output_pix_fmt = "rgb24"
+            model_scale = getattr(upscaler, "scale", MODEL_SPECS.get(model_name, {}).get("scale", 4))
+            initial_batch = choose_batch_size(
+                width,
+                height,
+                requested_batch_size=batch_size,
+                scale=model_scale,
+            )
+
+            encode_cmd = [
+                "ffmpeg", "-hide_banner", "-y", "-nostdin", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", output_pix_fmt,
+                "-s", f"{target_w}x{target_h}",
+                "-r", fps_str,
+                "-i", "-",
+                "-i", input_path,
+                "-map", "0:v:0", "-map", "1:a?",
+                *hevc_args,
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "96k",
+                output_path,
+            ]
+
             decoder = subprocess.Popen(
                 decode_cmd,
                 stdout=subprocess.PIPE,
@@ -496,35 +651,97 @@ def upscale_video_to_hevc(
             dec_err_thread.start()
             enc_err_thread.start()
 
-            current_batch = max(1, int(batch_size))
-            processed_frames = 0
-            while True:
-                raw_chunk = _read_exact(decoder.stdout, frame_bytes * current_batch)
-                if not raw_chunk:
-                    break
-                usable_frames = len(raw_chunk) // frame_bytes
-                if usable_frames <= 0:
-                    break
-                raw_chunk = raw_chunk[: usable_frames * frame_bytes]
+            read_queue = queue.Queue(maxsize=2)
+            write_queue = queue.Queue(maxsize=2)
+            batch_size_ref = [initial_batch]
 
+            def _reader_loop():
                 try:
-                    out_bytes = upscaler.upscale_batch(
-                        raw_chunk, width, height, target_w, target_h, usable_frames
-                    )
-                except RuntimeError as error:
-                    if "out of memory" in str(error).lower() and current_batch > 1:
-                        current_batch = 1
-                        parts = []
-                        for idx in range(usable_frames):
-                            single = raw_chunk[idx * frame_bytes : (idx + 1) * frame_bytes]
-                            parts.append(
-                                upscaler.upscale_batch(single, width, height, target_w, target_h, 1)
-                            )
-                        out_bytes = b"".join(parts)
-                    else:
-                        raise
+                    while not stop_event.is_set():
+                        target_batch = max(1, batch_size_ref[0])
+                        raw_chunk = _read_exact(decoder.stdout, frame_bytes * target_batch)
+                        if not raw_chunk:
+                            break
+                        usable_frames = len(raw_chunk) // frame_bytes
+                        if usable_frames <= 0:
+                            break
+                        raw_chunk = raw_chunk[: usable_frames * frame_bytes]
+                        if not _queue_put_cancellable(read_queue, (raw_chunk, usable_frames), stop_event):
+                            break
+                except Exception as error:
+                    if not stop_event.is_set():
+                        stage_errors.append(error)
+                        stop_event.set()
+                finally:
+                    try:
+                        read_queue.put_nowait(None)
+                    except queue.Full:
+                        pass
 
-                encoder.stdin.write(out_bytes)
+            def _writer_loop():
+                try:
+                    while True:
+                        try:
+                            chunk = write_queue.get(timeout=0.1)
+                        except queue.Empty:
+                            if stop_event.is_set():
+                                break
+                            continue
+                        if chunk is None:
+                            break
+                        encoder.stdin.write(chunk)
+                except Exception as error:
+                    if not stop_event.is_set():
+                        stage_errors.append(error)
+                        stop_event.set()
+                finally:
+                    if encoder is not None and encoder.stdin is not None:
+                        try:
+                            encoder.stdin.close()
+                        except Exception:
+                            pass
+
+            reader_thread = threading.Thread(target=_reader_loop, daemon=True)
+            writer_thread = threading.Thread(target=_writer_loop, daemon=True)
+            reader_thread.start()
+            writer_thread.start()
+
+            def _upscale_chunk_with_backoff(raw_chunk, usable_frames):
+                offset_frames = 0
+                parts = []
+                while offset_frames < usable_frames:
+                    step = min(batch_size_ref[0], usable_frames - offset_frames)
+                    sub_chunk = raw_chunk[
+                        offset_frames * frame_bytes : (offset_frames + step) * frame_bytes
+                    ]
+                    try:
+                        parts.append(
+                            upscaler.upscale_batch(
+                                sub_chunk, width, height, target_w, target_h, step
+                            )
+                        )
+                        offset_frames += step
+                    except RuntimeError as error:
+                        if "out of memory" in str(error).lower() and step > 1:
+                            batch_size_ref[0] = max(1, step // 2)
+                            continue
+                        raise
+                return parts[0] if len(parts) == 1 else b"".join(parts)
+
+            processed_frames = 0
+            while not stop_event.is_set():
+                try:
+                    item = read_queue.get(timeout=0.1)
+                except queue.Empty:
+                    if not reader_thread.is_alive():
+                        break
+                    continue
+                if item is None:
+                    break
+                raw_chunk, usable_frames = item
+                out_bytes = _upscale_chunk_with_backoff(raw_chunk, usable_frames)
+                if not _queue_put_cancellable(write_queue, out_bytes, stop_event):
+                    break
                 processed_frames += usable_frames
                 if progress_callback is not None:
                     if expected_frames:
@@ -536,7 +753,14 @@ def upscale_video_to_hevc(
                     except Exception:
                         pass
 
-            encoder.stdin.close()
+            if not stop_event.is_set():
+                _queue_put_cancellable(write_queue, None, stop_event)
+            reader_thread.join(timeout=5.0)
+            writer_thread.join(timeout=15.0)
+
+            if stage_errors:
+                raise stage_errors[0]
+
             decoder.wait()
             encoder.wait()
             dec_err_thread.join(timeout=5.0)
@@ -552,6 +776,7 @@ def upscale_video_to_hevc(
                 raise RuntimeError(detail or f"Encode ffmpeg gagal (code {encoder.returncode})")
             return True, ""
         except Exception as error:
+            stop_event.set()
             if output_path and os.path.exists(output_path):
                 try:
                     os.remove(output_path)
@@ -559,6 +784,7 @@ def upscale_video_to_hevc(
                     pass
             return False, str(error)
         finally:
+            stop_event.set()
             for proc in (decoder, encoder):
                 if proc is None:
                     continue
@@ -574,6 +800,6 @@ def upscale_video_to_hevc(
                             stream.close()
                         except Exception:
                             pass
-            for thread in (dec_err_thread, enc_err_thread):
+            for thread in (reader_thread, writer_thread, dec_err_thread, enc_err_thread):
                 if thread is not None and thread.is_alive():
                     thread.join(timeout=2.0)

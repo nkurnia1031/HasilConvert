@@ -267,6 +267,95 @@ class VideoUpscaleTests(unittest.TestCase):
             self.assertIn("CUDA out of memory", error)
             self.assertFalse(dst.exists())
 
+    def test_classify_upscale_mode_splits_realesrgan_fast_and_none(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HASILCONVERT_UPSCALE_AI_MAX_SHORT_SIDE", None)
+            self.assertEqual(video_upscale.classify_upscale_mode(640, 360), "realesrgan")
+            self.assertEqual(video_upscale.classify_upscale_mode(480, 854), "realesrgan")
+            self.assertEqual(video_upscale.classify_upscale_mode(540, 960), "realesrgan")
+            self.assertEqual(video_upscale.classify_upscale_mode(570, 1014), "realesrgan")
+            self.assertEqual(video_upscale.classify_upscale_mode(572, 1016), "fast")
+            self.assertEqual(video_upscale.classify_upscale_mode(608, 1080), "fast")
+            self.assertEqual(video_upscale.classify_upscale_mode(612, 1080), "fast")
+            self.assertEqual(video_upscale.classify_upscale_mode(1278, 718), "fast")
+            self.assertIsNone(video_upscale.classify_upscale_mode(720, 1280))
+            self.assertIsNone(video_upscale.classify_upscale_mode(1920, 1080))
+            self.assertIsNone(video_upscale.classify_upscale_mode(0, 480))
+
+        with patch.dict(os.environ, {"HASILCONVERT_UPSCALE_AI_MAX_SHORT_SIDE": "720"}):
+            self.assertEqual(video_upscale.classify_upscale_mode(608, 1080), "realesrgan")
+        with patch.dict(os.environ, {"HASILCONVERT_UPSCALE_AI_MAX_SHORT_SIDE": "0"}):
+            self.assertEqual(video_upscale.classify_upscale_mode(480, 854), "fast")
+
+    def test_choose_batch_size_scales_with_vram_and_respects_explicit_value(self):
+        self.assertEqual(video_upscale.choose_batch_size(480, 854, requested_batch_size=3), 3)
+        t4_free = 13 * 1024 * 1024 * 1024
+        batch_480 = video_upscale.choose_batch_size(480, 854, free_vram_bytes=t4_free)
+        batch_360 = video_upscale.choose_batch_size(360, 640, free_vram_bytes=t4_free)
+        batch_low = video_upscale.choose_batch_size(480, 854, free_vram_bytes=512 * 1024 * 1024)
+        self.assertGreaterEqual(batch_480, 8)
+        self.assertLessEqual(batch_480, video_upscale.DEFAULT_MAX_BATCH_SIZE)
+        self.assertEqual(batch_360, video_upscale.DEFAULT_MAX_BATCH_SIZE)
+        self.assertEqual(batch_low, 1)
+
+    def test_upscale_video_to_hevc_uses_yuv420p_input_pix_fmt_and_halves_batch_on_oom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "lowres.mp4"
+            dst = Path(tmp) / "lowres_recode.mp4"
+            src.write_bytes(b"input")
+
+            src_w, src_h = 4, 2
+            frame_bytes = src_w * src_h * 3
+            raw_stream = b"".join(bytes([i]) * frame_bytes for i in range(1, 7))  # 6 frames
+
+            commands = []
+            encoded_chunks = []
+
+            class YuvOomUpscaler:
+                output_pix_fmt = "yuv420p"
+                scale = 4
+
+                def __init__(self):
+                    self.batch_sizes_seen = []
+
+                def upscale_batch(self, raw_batch, w, h, out_w, out_h, num_frames):
+                    self.batch_sizes_seen.append(num_frames)
+                    if num_frames > 2:
+                        raise RuntimeError("CUDA out of memory")
+                    return b"\x10" * (num_frames * 6)
+
+            def fake_popen(cmd, **kwargs):
+                commands.append(cmd)
+                if cmd[-1] == "-":
+                    return FakePipeProcess(stdout_data=raw_stream, returncode=0)
+                proc = FakePipeProcess(returncode=0)
+                proc.stdin = RecordingStdin(encoded_chunks)
+                Path(cmd[-1]).write_bytes(b"hevc-output")
+                return proc
+
+            upscaler = YuvOomUpscaler()
+            with patch.object(video_upscale.subprocess, "Popen", side_effect=fake_popen):
+                ok, error = video_upscale.upscale_video_to_hevc(
+                    str(src),
+                    str(dst),
+                    width=src_w,
+                    height=src_h,
+                    fps=30.0,
+                    duration=0.2,
+                    encoder_args=["-c:v", "hevc_nvenc"],
+                    frame_upscaler=upscaler,
+                    batch_size=4,
+                )
+
+            self.assertTrue(ok, error)
+            enc_cmd = commands[1]
+            raw_idx = enc_cmd.index("rawvideo")
+            self.assertEqual(enc_cmd[raw_idx + 1 : raw_idx + 3], ["-pix_fmt", "yuv420p"])
+            # Batch 4 kena OOM -> turun bertahap ke 2 (tidak langsung 1) lalu sukses untuk sisa frame
+            self.assertEqual(upscaler.batch_sizes_seen[0], 4)
+            self.assertEqual(upscaler.batch_sizes_seen[1:], [2, 2, 2])
+            self.assertEqual(b"".join(encoded_chunks), b"\x10" * (6 * 6))
+
 
 if __name__ == "__main__":
     unittest.main()
