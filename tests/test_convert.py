@@ -468,7 +468,7 @@ class ConvertTests(unittest.TestCase):
             convert.subprocess, "run", side_effect=verify
         ):
             ok = convert.convert_ts_to_mp4(
-                str(self.source), cpu_quota=None, progress_callback=events.append
+                str(self.source), cpu_quota=None, progress_callback=events.append, upscale=True
             )
 
         self.assertTrue(ok)
@@ -514,7 +514,7 @@ class ConvertTests(unittest.TestCase):
             convert.subprocess, "run", side_effect=verify
         ):
             ok = convert.convert_ts_to_mp4(
-                str(self.source), cpu_quota=None, progress_callback=events.append
+                str(self.source), cpu_quota=None, progress_callback=events.append, upscale=True
             )
 
         self.assertFalse(ok)
@@ -523,7 +523,7 @@ class ConvertTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual(events[-1].status, "failed")
 
-    def test_non_colab_gpu_does_not_invoke_realesrgan_upscale(self):
+    def test_colab_gpu_defaults_to_convert_only_without_explicit_upscale(self):
         def encode(command, **kwargs):
             Path(command[-1]).write_bytes(b"encoded")
             return 0
@@ -541,7 +541,7 @@ class ConvertTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, stdout="", stderr=b"")
 
         gpu_info = {"backend": "nvenc", "encoder": "hevc_nvenc"}
-        with patch.dict(os.environ, {}, clear=True), patch.object(
+        with patch.dict(os.environ, {"COLAB_GPU": "1"}, clear=True), patch.object(
             convert, "detect_gpu", return_value=gpu_info
         ), patch.object(
             convert.video_upscale, "upscale_video_to_hevc"
@@ -648,7 +648,7 @@ class ConvertTests(unittest.TestCase):
             convert, "verify_mp4_file", side_effect=fake_verify
         ):
             convert.convert_all_ts_files(
-                str(self.folder), workers=4, progress_callback=on_progress
+                str(self.folder), workers=4, progress_callback=on_progress, upscale=True
             )
 
         self.assertTrue(three_converts_active.is_set())
@@ -699,7 +699,7 @@ class ConvertTests(unittest.TestCase):
             convert, "verify_mp4_file", return_value=(True, "")
         ):
             convert.convert_all_ts_files(
-                str(self.folder), workers=4, progress_callback=on_progress
+                str(self.folder), workers=4, progress_callback=on_progress, upscale=True
             )
 
         self.assertEqual(max_active_started[0], 1)
@@ -759,7 +759,7 @@ class ConvertTests(unittest.TestCase):
         ), patch.object(
             convert, "verify_mp4_file", return_value=(True, "")
         ):
-            convert.convert_all_ts_files(str(self.folder), workers=4)
+            convert.convert_all_ts_files(str(self.folder), workers=4, upscale=True)
 
         self.assertTrue(four_converts_active.is_set())
         self.assertEqual(max_active_converts[0], 4)
@@ -792,7 +792,7 @@ class ConvertTests(unittest.TestCase):
             convert, "verify_mp4_file", return_value=(True, "")
         ):
             ok = convert.convert_ts_to_mp4(
-                str(self.source), cpu_quota=None, progress_callback=events.append
+                str(self.source), cpu_quota=None, progress_callback=events.append, upscale=True
             )
 
         self.assertTrue(ok)
@@ -847,7 +847,7 @@ class ConvertTests(unittest.TestCase):
         ), patch.object(
             convert, "verify_mp4_file", return_value=(True, "")
         ):
-            convert.convert_all_ts_files(str(self.folder), workers=4)
+            convert.convert_all_ts_files(str(self.folder), workers=4, upscale=True)
 
         realesrgan_mock.assert_not_called()
         self.assertTrue(four_active.is_set())

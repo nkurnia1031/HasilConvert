@@ -615,7 +615,7 @@ def should_use_realesrgan(gpu_info, upscale=None):
     has_cuda_gpu = bool(gpu_info and gpu_info.get("backend") == "nvenc")
     if upscale is True or (upscale is None and env_flag in ("1", "true", "yes", "on")):
         return has_cuda_gpu
-    return has_cuda_gpu and _is_colab()
+    return False
 
 
 def find_video_files(source_folder):

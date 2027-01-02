@@ -2390,42 +2390,7 @@ class JalanTests(unittest.TestCase):
             self.assertFalse((work_dir / "utama261228").exists())
             self.assertFalse((work_dir / "utama261228v2").exists())
 
-    def test_main_pipeline_parses_upscale_flags_without_breaking_positional_paths(self):
-        import sys
-
-        captured = {}
-
-        def fake_pipeline(source_dir, work_dir, **kwargs):
-            captured["source_dir"] = source_dir
-            captured["work_dir"] = work_dir
-            captured["upscale_env"] = os.environ.get("HASILCONVERT_UPSCALE")
-            captured["model_env"] = os.environ.get("HASILCONVERT_UPSCALE_MODEL")
-            return True
-
-        with patch.object(jalan, "_ensure_dependencies"), patch.object(
-            jalan, "run_colab_pipeline", side_effect=fake_pipeline
-        ), patch.dict(os.environ, {}, clear=True), patch.object(
-            sys,
-            "argv",
-            [
-                "jalan.py",
-                "--pipeline",
-                "--upscale-model",
-                "realesr-animevideov3",
-                "--no-upscale",
-                "/tmp/src_dir",
-                "/tmp/work_dir",
-                "--no-backup",
-            ],
-        ):
-            jalan.main()
-
-        self.assertEqual(captured["source_dir"], "/tmp/src_dir")
-        self.assertEqual(captured["work_dir"], "/tmp/work_dir")
-        self.assertEqual(captured["upscale_env"], "0")
-        self.assertEqual(captured["model_env"], "realesr-animevideov3")
-
-    def test_colab_live_display_shows_active_files_with_upscale_and_convert_modes(self):
+    def test_colab_live_display_shows_active_files_with_convert_and_image_modes(self):
         import sys
         import types
 
@@ -2452,31 +2417,26 @@ class JalanTests(unittest.TestCase):
         ):
             dash = jalan.ColabLiveDisplay(total_units=2)
             dash.files_discovered = 5
-            dash.active_files["/content/colab_belum/a/clip1.mp4"] = 42.0
-            dash.active_operations["/content/colab_belum/a/clip1.mp4"] = "Upscale 480x854->720x1280"
+            dash.active_files["/content/colab_belum/a/photo1.jpg"] = 42.0
+            dash.active_operations["/content/colab_belum/a/photo1.jpg"] = "Gambar"
             dash.active_files["/content/colab_belum/a/clip2.mp4"] = 78.0
             dash.active_operations["/content/colab_belum/a/clip2.mp4"] = "Convert"
             dash.done = 2
-            dash.upscaled = 1
             dash.refresh(force=True)
 
         latest_html = rendered[-1]
-        self.assertIn("clip1.mp4", latest_html)
-        self.assertIn("Upscale 480x854-&gt;720x1280", latest_html)
+        self.assertIn("photo1.jpg", latest_html)
+        self.assertIn("Gambar", latest_html)
         self.assertIn("42%", latest_html)
         self.assertIn("clip2.mp4", latest_html)
         self.assertIn("Convert", latest_html)
         self.assertIn("78%", latest_html)
-        self.assertIn("upscale 1", latest_html)
 
         text_summary = dash._render_text_summary()
-        self.assertIn("[Upscale 480x854->720x1280] clip1.mp4 (42%)", text_summary)
+        self.assertIn("[Gambar] photo1.jpg (42%)", text_summary)
         self.assertIn("[Convert] clip2.mp4 (78%)", text_summary)
 
-        final_summary = dash.render_final_summary(1000, 500)
-        self.assertIn("- Upscale      : 1 video", final_summary)
-
-    def test_pipeline_logs_active_upscale_and_convert_files_to_progress_log(self):
+    def test_pipeline_skips_upscale_folder_and_runs_convert_and_image_only(self):
         import shutil
         import subprocess
 
@@ -2486,25 +2446,26 @@ class JalanTests(unittest.TestCase):
             work_dir = root / "colab_belum_work"
             backup_root = root / "drive_colab"
             album = source_dir / "AlbumMix"
+            upscale_dir = source_dir / "upscale"
             album.mkdir(parents=True)
+            upscale_dir.mkdir(parents=True)
             work_dir.mkdir()
             (work_dir / ".pass").write_text("log_secret\n", encoding="utf-8")
-            (album / "lowres.mp4").write_bytes(b"v" * 200)
             (album / "hd.mp4").write_bytes(b"v" * 200)
+            (upscale_dir / "keep_for_upscale.mp4").write_bytes(b"u" * 200)
+
+            converted_files = []
 
             def fake_video_converter(path, progress_callback=None, **kwargs):
                 for item in sorted(Path(path).glob("*.mp4")):
+                    converted_files.append(item.name)
                     progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
-                    if item.name == "lowres.mp4":
-                        op = "Upscale 480x854->720x1280"
-                    else:
-                        op = "Convert"
                     progress_callback(
-                        ProgressEvent(str(item), "video", "progress", percent=50, operation=op)
+                        ProgressEvent(str(item), "video", "progress", percent=50, operation="Convert")
                     )
                     item.write_bytes(b"x" * 100)
                     progress_callback(
-                        ProgressEvent(str(item), "video", "completed", percent=100, operation=op)
+                        ProgressEvent(str(item), "video", "completed", percent=100, operation="Convert")
                     )
 
             def fake_image_compressor(path, progress_callback=None):
@@ -2536,10 +2497,11 @@ class JalanTests(unittest.TestCase):
                 )
 
             self.assertTrue(ok)
+            self.assertEqual(converted_files, ["hd.mp4"])
+            # Folder upscale di colab_belum tidak disentuh sama sekali oleh jalan.py
+            self.assertTrue((upscale_dir / "keep_for_upscale.mp4").is_file())
             log_content = (work_dir / ".progress.log").read_text(encoding="utf-8")
-            self.assertIn("[Upscale 480x854->720x1280] lowres.mp4", log_content)
             self.assertIn("[Convert] hd.mp4", log_content)
-            self.assertIn("- Upscale      : 1 video", log_content)
 
     def test_pipeline_reuses_already_extracted_archive_in_work_dir_without_recopy_or_reextract(self):
         import shutil
@@ -2705,168 +2667,6 @@ class JalanTests(unittest.TestCase):
             self.assertIn("same.mp4", converted)
             self.assertIn("fresh.mp4", converted)
             self.assertNotIn("stale.mp4", converted)
-
-    def test_pipeline_defers_upscaled_video_from_triggering_early_grouping_in_root_folder(self):
-        import shutil
-        import subprocess
-        import time
-
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory)
-            source_dir = root / "colab_belum"
-            work_dir = root / "colab_belum_work"
-            backup_root = root / "drive_colab"
-            album = source_dir / "AlbumUp"
-            album.mkdir(parents=True)
-            work_dir.mkdir()
-            (work_dir / ".pass").write_text("up_secret\n", encoding="utf-8")
-            (album / "a_upscale.mp4").write_bytes(b"v" * 200)
-            (album / "b_conv1.mp4").write_bytes(b"v" * 200)
-            (album / "c_conv2.mp4").write_bytes(b"v" * 200)
-
-            batches_seen = []
-            early_7z_triggered = []
-
-            def fake_7z(cmd, cwd=None, **kwargs):
-                if cmd[0] != "7z":
-                    return subprocess.CompletedProcess(cmd, 0, stdout="")
-                group_dir = Path(cwd, cmd[3])
-                packed = sorted(p.name for p in group_dir.rglob("*") if p.is_file())
-                batches_seen.append(packed)
-                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
-                shutil.rmtree(group_dir)
-                return subprocess.CompletedProcess(cmd, 0)
-
-            def fake_video_converter(path, progress_callback=None, **kwargs):
-                for item in sorted(Path(path).glob("*.mp4")):
-                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
-                    recode = item.with_name(f"{item.stem}_recode.mp4")
-                    if item.name == "a_upscale.mp4":
-                        op = "Upscale 480x854->720x1280"
-                        recode.write_bytes(b"u" * 600)  # > max_bytes (500)
-                    else:
-                        op = "Convert"
-                        recode.write_bytes(b"c" * 200)  # 200 + 200 = 400 < max_bytes
-                    item.unlink()
-                    progress_callback(
-                        ProgressEvent(str(item), "video", "progress", percent=50, operation=op)
-                    )
-                    progress_callback(
-                        ProgressEvent(str(item), "video", "completed", percent=100, operation=op)
-                    )
-                    if item.name in ("a_upscale.mp4", "b_conv1.mp4"):
-                        time.sleep(0.05)
-                        if batches_seen:
-                            early_7z_triggered.append(item.name)
-
-            def fake_image_compressor(path, progress_callback=None):
-                pass
-
-            with patch.object(
-                jalan.img_compress, "get_supported_image_extensions", return_value=set()
-            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
-                io.StringIO()
-            ):
-                ok = jalan.run_colab_pipeline(
-                    str(source_dir),
-                    str(work_dir),
-                    backup_root=str(backup_root),
-                    max_bytes=500,
-                    backup=True,
-                    cleanup_source=True,
-                    shutdown=False,
-                    quiet=True,
-                    video_converter=fake_video_converter,
-                    image_compressor=fake_image_compressor,
-                )
-
-            self.assertTrue(ok)
-            self.assertEqual(early_7z_triggered, [])
-            flattened = sorted(name for batch in batches_seen for name in batch)
-            self.assertEqual(
-                flattened,
-                ["a_upscale_recode.mp4", "b_conv1_recode.mp4", "c_conv2_recode.mp4"],
-            )
-            self.assertFalse(album.exists())
-
-    def test_pipeline_defers_upscaled_video_from_triggering_early_grouping_in_child_subfolder(self):
-        import shutil
-        import subprocess
-        import time
-
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory)
-            source_dir = root / "colab_belum"
-            work_dir = root / "colab_belum_work"
-            backup_root = root / "drive_colab"
-            sub = source_dir / "AlbumTree" / "SubA"
-            sub.mkdir(parents=True)
-            work_dir.mkdir()
-            (work_dir / ".pass").write_text("sub_secret\n", encoding="utf-8")
-            (sub / "a_fast_up.mp4").write_bytes(b"v" * 200)
-            (sub / "b_conv.mp4").write_bytes(b"v" * 200)
-
-            batches_seen = []
-            early_7z_triggered = []
-
-            def fake_7z(cmd, cwd=None, **kwargs):
-                if cmd[0] != "7z":
-                    return subprocess.CompletedProcess(cmd, 0, stdout="")
-                group_dir = Path(cwd, cmd[3])
-                packed = sorted(p.name for p in group_dir.rglob("*") if p.is_file())
-                batches_seen.append(packed)
-                Path(cwd, f"{cmd[2]}.001").write_bytes(b"7zdata")
-                shutil.rmtree(group_dir)
-                return subprocess.CompletedProcess(cmd, 0)
-
-            def fake_video_converter(path, progress_callback=None, **kwargs):
-                for item in sorted(Path(path).rglob("*.mp4")):
-                    progress_callback(ProgressEvent(str(item), "video", "started", percent=0))
-                    recode = item.with_name(f"{item.stem}_recode.mp4")
-                    if item.name == "a_fast_up.mp4":
-                        op = "Upscale Fast 608x1080->720x1278"
-                        recode.write_bytes(b"u" * 600)  # > max_bytes (500)
-                    else:
-                        op = "Convert"
-                        recode.write_bytes(b"c" * 200)
-                    item.unlink()
-                    progress_callback(
-                        ProgressEvent(str(item), "video", "progress", percent=50, operation=op)
-                    )
-                    progress_callback(
-                        ProgressEvent(str(item), "video", "completed", percent=100, operation=op)
-                    )
-                    if item.name == "a_fast_up.mp4":
-                        time.sleep(0.05)
-                        if batches_seen:
-                            early_7z_triggered.append(item.name)
-
-            def fake_image_compressor(path, progress_callback=None):
-                pass
-
-            with patch.object(
-                jalan.img_compress, "get_supported_image_extensions", return_value=set()
-            ), patch.object(jalan, "run_7z", side_effect=fake_7z), redirect_stdout(
-                io.StringIO()
-            ):
-                ok = jalan.run_colab_pipeline(
-                    str(source_dir),
-                    str(work_dir),
-                    backup_root=str(backup_root),
-                    max_bytes=500,
-                    backup=True,
-                    cleanup_source=True,
-                    shutdown=False,
-                    quiet=True,
-                    video_converter=fake_video_converter,
-                    image_compressor=fake_image_compressor,
-                )
-
-            self.assertTrue(ok)
-            self.assertEqual(early_7z_triggered, [])
-            flattened = sorted(name for batch in batches_seen for name in batch)
-            self.assertEqual(flattened, ["a_fast_up_recode.mp4", "b_conv_recode.mp4"])
-            self.assertTrue((backup_root / "AlbumTree" / "SubA" / "group 1.7z.001").is_file())
 
 
 if __name__ == "__main__":

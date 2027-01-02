@@ -170,9 +170,6 @@ class ConversionCheckpoint:
     child_source_units: dict = field(default_factory=dict)
     parent_pending: list = field(default_factory=list)
     parent_bytes: int = 0
-    parent_deferred_upscale: list = field(default_factory=list)
-    parent_deferred_upscale_bytes: int = 0
-    parent_deferred_source_units: dict = field(default_factory=dict)
     parent_children: list = field(default_factory=list)
     parent_source_units: dict = field(default_factory=dict)
     all_source_paths: set = field(default_factory=set)
@@ -188,8 +185,6 @@ def _new_checkpoint_child_state():
         "pending": [],
         "bytes": 0,
         "pending_bytes": 0,
-        "deferred_upscale": [],
-        "deferred_upscale_bytes": 0,
         "uses_child_destination": False,
         "complete": False,
     }
@@ -1271,11 +1266,16 @@ def _backup_loose_files(work_dir, backup_root=DRIVE_BACKUP_DIR,
     return True, moved_targets
 
 
+def _default_video_converter(*args, **kwargs):
+    kwargs.setdefault("upscale", False)
+    return convert.convert_all_ts_files(*args, **kwargs)
+
+
 def process_file(file_path, console=None, video_converter=None, image_compressor=None,
                  plain=None, backup=False, backup_root=DRIVE_BACKUP_DIR, password=None):
     if plain is None:
         plain = is_colab() and console is None
-    video_converter = video_converter or convert.convert_all_ts_files
+    video_converter = video_converter or _default_video_converter
     image_compressor = image_compressor or img_compress.compress_images
 
     with open(file_path, "r", encoding="utf-8") as file:
@@ -1546,6 +1546,8 @@ def _group_source_entries(source_dir):
             continue
         full_path = os.path.join(source_dir, name)
         if os.path.isdir(full_path):
+            if name.lower() == "upscale":
+                continue
             _, dir_units = _collect_dir_source_units(source_dir, name)
             units.extend(dir_units)
         elif os.path.isfile(full_path):
@@ -1601,7 +1603,6 @@ class ColabLiveDisplay:
         self.done = 0
         self.skipped = 0
         self.failed = 0
-        self.upscaled = 0
         self.active_files = {}
         self.active_operations = {}
         self.active_folder_info = ""
@@ -1700,16 +1701,13 @@ class ColabLiveDisplay:
             if self.before_bytes > 0
             else 0.0
         )
-        upscale_note = f" (upscale {self.upscaled})" if self.upscaled else ""
         active_entries = self._active_file_entries()
         active_html = ""
         if active_entries:
             rows = []
             for filename, op, pct in active_entries[:8]:
                 op_lower = op.lower()
-                if op_lower.startswith("upscale"):
-                    badge_bg = "#7c3aed"
-                elif op_lower.startswith("gambar") or op_lower.startswith("image"):
+                if op_lower.startswith("gambar") or op_lower.startswith("image"):
                     badge_bg = "#059669"
                 else:
                     badge_bg = "#2563eb"
@@ -1759,7 +1757,7 @@ class ColabLiveDisplay:
             "<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px;"
             "padding-top:10px;border-top:1px solid #2e3444;font-size:12px;'>"
             f"<div><span style='color:#9ca3af;'>Media:</span> {self.videos_discovered} video, {self.images_discovered} gambar</div>"
-            f"<div><span style='color:#9ca3af;'>Status:</span> done {self.done}{upscale_note} · skip {self.skipped} · fail {self.failed}</div>"
+            f"<div><span style='color:#9ca3af;'>Status:</span> done {self.done} · skip {self.skipped} · fail {self.failed}</div>"
             f"<div><span style='color:#9ca3af;'>Ukuran:</span> {_format_size(self.before_bytes)} &rarr; {_format_size(current_after)} ({saved_pct:.1f}%)</div>"
             "</div>"
             f"{active_html}"
@@ -1809,16 +1807,10 @@ class ColabLiveDisplay:
             f"- Copy Drive   : {self.copy_done}/{self.total_units} item ({_format_size(self.copy_bytes)})",
             f"- Extract      : {self.extract_done}/{self.total_units} item",
             f"- Convert      : {processed}/{self.files_discovered} file (done:{self.done} skip:{self.skipped} fail:{self.failed})",
+            f"- Grouping 7z  : {self.groups_created} grup",
+            f"- Upload Drive : {self.upload_done} grup ({self.upload_parts} file arsip)",
+            f"- Penghematan  : {_format_size(grand_before)} -> {_format_size(grand_after)} (hemat {saved_pct:.1f}%)",
         ]
-        if self.upscaled > 0:
-            lines.append(f"- Upscale      : {self.upscaled} video")
-        lines.extend(
-            [
-                f"- Grouping 7z  : {self.groups_created} grup",
-                f"- Upload Drive : {self.upload_done} grup ({self.upload_parts} file arsip)",
-                f"- Penghematan  : {_format_size(grand_before)} -> {_format_size(grand_after)} (hemat {saved_pct:.1f}%)",
-            ]
-        )
         return "\n".join(lines)
 
     def _write_log_line(self, now, force=False, text_line=None):
@@ -1870,7 +1862,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
     work_dir = os.path.abspath(work_dir)
     if quiet is None:
         quiet = is_colab()
-    video_converter = video_converter or convert.convert_all_ts_files
+    video_converter = video_converter or _default_video_converter
     image_compressor = image_compressor or img_compress.compress_images
     extractor = extractor or extract.extract_archive
 
@@ -2235,16 +2227,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             )
         )
 
-    def _flush_parent_checkpoint(checkpoint, unit_complete=False, include_deferred=False):
-        if include_deferred and (
-            checkpoint.parent_deferred_upscale or checkpoint.parent_deferred_source_units
-        ):
-            checkpoint.parent_pending.extend(checkpoint.parent_deferred_upscale)
-            checkpoint.parent_bytes += checkpoint.parent_deferred_upscale_bytes
-            checkpoint.parent_deferred_upscale = []
-            checkpoint.parent_deferred_upscale_bytes = 0
-            checkpoint.parent_source_units.update(checkpoint.parent_deferred_source_units)
-            checkpoint.parent_deferred_source_units = {}
+    def _flush_parent_checkpoint(checkpoint, unit_complete=False):
         if (
             not checkpoint.parent_pending
             and not checkpoint.parent_children
@@ -2266,8 +2249,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         checkpoint.parent_source_units = {}
 
     def _store_checkpoint_payload(checkpoint, source_path, status,
-                                  resume_skip=True, source_rel=None,
-                                  defer_grouping=False):
+                                  resume_skip=True, source_rel=None):
         if not os.path.isfile(source_path):
             return
         if os.path.basename(source_path).lower() == ".pass":
@@ -2309,10 +2291,6 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             child_state = checkpoint.children.setdefault(
                 child, _new_checkpoint_child_state()
             )
-            if defer_grouping:
-                child_state["deferred_upscale"].append(entry)
-                child_state["deferred_upscale_bytes"] += size_bytes
-                return
             if child_state["uses_child_destination"]:
                 _flush_parent_checkpoint(checkpoint)
             child_state["pending"].append(entry)
@@ -2329,10 +2307,6 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 child_state["pending"] = []
                 child_state["pending_bytes"] = 0
         else:
-            if defer_grouping:
-                checkpoint.parent_deferred_upscale.append(entry)
-                checkpoint.parent_deferred_upscale_bytes += size_bytes
-                return
             checkpoint.parent_pending.append(entry)
             checkpoint.parent_bytes += size_bytes
             if checkpoint.parent_bytes >= max_bytes:
@@ -2358,14 +2332,6 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         "preserved",
                         resume_skip=resume_skip,
                     )
-        if child_state["deferred_upscale"]:
-            child_state["pending"].extend(child_state["deferred_upscale"])
-            child_state["bytes"] += child_state["deferred_upscale_bytes"]
-            child_state["pending_bytes"] += child_state["deferred_upscale_bytes"]
-            child_state["deferred_upscale"] = []
-            child_state["deferred_upscale_bytes"] = 0
-            if child_state["pending_bytes"] >= max_bytes:
-                child_state["uses_child_destination"] = True
         child_state["complete"] = mark_complete
         if mark_complete:
             child_state["all_paths"] = sorted(
@@ -2401,10 +2367,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
 
     def _flush_checkpoint(checkpoint, unit_complete=True):
         if checkpoint.single_file:
-            if checkpoint.parent_pending or checkpoint.parent_deferred_upscale:
-                _flush_parent_checkpoint(
-                    checkpoint, unit_complete=unit_complete, include_deferred=True
-                )
+            if checkpoint.parent_pending:
+                _flush_parent_checkpoint(checkpoint, unit_complete=unit_complete)
             elif unit_complete:
                 _queue_checkpoint_batch(
                     [], checkpoint.folder_name, checkpoint,
@@ -2447,10 +2411,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                     os.rmdir(current_root)
                 except OSError:
                     pass
-        if checkpoint.parent_pending or checkpoint.parent_deferred_upscale:
-            _flush_parent_checkpoint(
-                checkpoint, unit_complete=unit_complete, include_deferred=True
-            )
+        if checkpoint.parent_pending:
+            _flush_parent_checkpoint(checkpoint, unit_complete=unit_complete)
         elif unit_complete:
             _queue_checkpoint_batch(
                 [], checkpoint.folder_name, checkpoint,
@@ -3210,14 +3172,6 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         if event.status not in TERMINAL_STATUSES:
             return
 
-        with dashboard._lock:
-            prev_op = dashboard.active_operations.get(event.path)
-        final_op_preview = event.operation or prev_op or ""
-        is_upscale_completed = (
-            event.status == "completed"
-            and final_op_preview.lower().startswith("upscale")
-        )
-
         checkpoint = active_checkpoint[0]
         if backup and checkpoint is not None:
             try:
@@ -3246,7 +3200,6 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                 first_dir = relative_source.split("/", 1)[0]
                 child = first_dir if "/" in relative_source else None
                 defer_folder_image = event.stage == "image" and not checkpoint.single_file
-                defer_upscale_grouping = is_upscale_completed and not checkpoint.single_file
                 with checkpoint.lock:
                     if checkpoint.single_file:
                         checkpoint.terminal_paths.add(relative_source)
@@ -3259,7 +3212,6 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                             event.status,
                             resume_skip=True,
                             source_rel=relative_source,
-                            defer_grouping=defer_upscale_grouping,
                         )
                     if child:
                         checkpoint.child_done[child] = (
@@ -3287,11 +3239,8 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
             detail = _format_active_detail(active_sub_state)
         with dashboard._lock:
             dashboard.active_files.pop(event.path, None)
-            prev_op = dashboard.active_operations.pop(event.path, None)
+            dashboard.active_operations.pop(event.path, None)
             logged_file_ops.pop(event.path, None)
-            final_op = event.operation or prev_op or ""
-            if event.status == "completed" and final_op.lower().startswith("upscale"):
-                dashboard.upscaled += 1
             counter_name = TERMINAL_STATUS_COUNTERS.get(event.status)
             if counter_name:
                 setattr(
@@ -3354,7 +3303,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
         for parent_name in list(parent_checkpoints):
             cp = parent_checkpoints.pop(parent_name)
             with cp.lock:
-                _flush_parent_checkpoint(cp, unit_complete=False, include_deferred=True)
+                _flush_parent_checkpoint(cp, unit_complete=False)
             _remove_empty_parent_work_dir(parent_name)
 
     try:
@@ -3523,9 +3472,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         )
                         if parent_unit_counts[parent_folder] <= 0:
                             with checkpoint.lock:
-                                _flush_parent_checkpoint(
-                                    checkpoint, unit_complete=False, include_deferred=True
-                                )
+                                _flush_parent_checkpoint(checkpoint, unit_complete=False)
                             parent_checkpoints.pop(parent_folder, None)
                             _remove_empty_parent_work_dir(parent_folder)
                     else:
@@ -3599,6 +3546,7 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                                         threads=convert.default_threads(),
                                         cpu_quota=convert.default_cpu_quota(),
                                         progress_callback=_on_progress,
+                                        upscale=False,
                                     )
                     else:
                         if single_image_extensions is None:
@@ -3660,32 +3608,16 @@ def run_colab_pipeline(source_dir, work_dir, backup_root=DRIVE_BACKUP_DIR,
                         )
                         if parent_folder:
                             if file_ok:
-                                is_deferred = any(
-                                    entry["source_path"] == relative_source
-                                    for entry in single_checkpoint.parent_deferred_upscale
-                                )
-                                if is_deferred:
-                                    single_checkpoint.parent_deferred_source_units[
-                                        relative_source
-                                    ] = source_unit
-                                else:
-                                    single_checkpoint.parent_source_units[
-                                        relative_source
-                                    ] = source_unit
+                                single_checkpoint.parent_source_units[relative_source] = source_unit
                             parent_unit_counts[parent_folder] = (
                                 parent_unit_counts.get(parent_folder, 1) - 1
                             )
-                            is_last_parent_unit = parent_unit_counts[parent_folder] <= 0
                             if (
                                 single_checkpoint.parent_bytes >= max_bytes
-                                or is_last_parent_unit
+                                or parent_unit_counts[parent_folder] <= 0
                             ):
-                                _flush_parent_checkpoint(
-                                    single_checkpoint,
-                                    unit_complete=False,
-                                    include_deferred=is_last_parent_unit,
-                                )
-                                if is_last_parent_unit:
+                                _flush_parent_checkpoint(single_checkpoint, unit_complete=False)
+                                if parent_unit_counts[parent_folder] <= 0:
                                     parent_checkpoints.pop(parent_folder, None)
                                     _remove_empty_parent_work_dir(parent_folder)
                         else:
@@ -3823,15 +3755,6 @@ def main():
         return
 
     _ensure_dependencies()
-    if "--upscale" in sys.argv:
-        os.environ["HASILCONVERT_UPSCALE"] = "1"
-    elif "--no-upscale" in sys.argv:
-        os.environ["HASILCONVERT_UPSCALE"] = "0"
-    for arg_idx, arg in enumerate(sys.argv[1:], start=1):
-        if arg == "--upscale-model" and arg_idx + 1 < len(sys.argv):
-            os.environ["HASILCONVERT_UPSCALE_MODEL"] = sys.argv[arg_idx + 1].strip()
-        elif arg.startswith("--upscale-model="):
-            os.environ["HASILCONVERT_UPSCALE_MODEL"] = arg.split("=", 1)[1].strip()
 
     if "--backup" in sys.argv:
         backup = True
@@ -3843,17 +3766,7 @@ def main():
 
     if "--pipeline" in sys.argv:
         idx = sys.argv.index("--pipeline")
-        positional = []
-        skip_next = False
-        for arg in sys.argv[idx + 1:]:
-            if skip_next:
-                skip_next = False
-                continue
-            if arg == "--upscale-model":
-                skip_next = True
-                continue
-            if not arg.startswith("-"):
-                positional.append(arg)
+        positional = [arg for arg in sys.argv[idx + 1:] if not arg.startswith("-")]
         source_dir = positional[0] if len(positional) >= 1 else "/content/drive/MyDrive/backup/colab_belum"
         work_dir = positional[1] if len(positional) >= 2 else "/content/colab_belum"
         password = _read_path_password(work_dir, extra_dirs=(source_dir,))
